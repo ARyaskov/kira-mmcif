@@ -10,3 +10,14 @@ categories = ["science"]
 
 [dependencies]
 smallvec = "1.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
+debug = true

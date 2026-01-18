@@ -25,6 +25,15 @@ Signature:
 pub fn read_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError>;
 ```
 
+## Installation
+
+Add to `Cargo.toml`:
+
+```toml
+[dependencies]
+kira-mmcif = "*"
+```
+
 ### Data model (Gemmi-inspired, Rust-native)
 
 ```rust
