@@ -1,47 +1,11 @@
+use crate::error::MmCifError;
 use crate::model::{Atom, AtomName, Chain, ChainId, Model, Residue, ResidueName, Structure};
 use smallvec::SmallVec;
 use std::collections::HashMap;
-use std::fmt;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
-use std::path::Path;
+use std::io::BufRead;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-#[derive(Debug)]
-pub enum MmCifError {
-    Io(io::Error),
-    Parse(String),
-    MissingField(&'static str),
-    InvalidChainId(String),
-    InvalidModelCount(usize),
-}
-
-impl fmt::Display for MmCifError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(err) => write!(f, "io error: {err}"),
-            Self::Parse(msg) => write!(f, "parse error: {msg}"),
-            Self::MissingField(name) => write!(f, "missing required field: {name}"),
-            Self::InvalidChainId(id) => write!(f, "invalid chain id: {id}"),
-            Self::InvalidModelCount(count) => write!(f, "expected 1 model, got {count}"),
-        }
-    }
-}
-
-impl std::error::Error for MmCifError {}
-
-impl From<io::Error> for MmCifError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-pub fn read_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    parse_structure(reader)
-}
-
-fn parse_structure<R: BufRead>(reader: R) -> Result<Structure, MmCifError> {
+pub(crate) fn parse_structure<R: BufRead>(reader: R) -> Result<Structure, MmCifError> {
     let mut tokenizer = Tokenizer::new(reader);
     let mut structure = Structure::default();
     structure.models.push(Model::default());
@@ -190,7 +154,7 @@ fn parse_loop<R: BufRead>(
                 idx_cartn_z,
                 idx_label_alt_id,
                 idx_model,
-            )?;
+            );
         }
 
         value_index += 1;
@@ -214,18 +178,44 @@ fn is_loop_terminator(token: &str) -> bool {
         || token.starts_with('_')
 }
 
-#[derive(Default)]
 struct AtomRow {
-    group_pdb: Option<String>,
-    label_atom_id: Option<String>,
-    label_comp_id: Option<String>,
-    label_asym_id: Option<String>,
-    label_seq_id: Option<String>,
-    cartn_x: Option<String>,
-    cartn_y: Option<String>,
-    cartn_z: Option<String>,
-    label_alt_id: Option<String>,
-    model_num: Option<String>,
+    group_is_atom: Option<bool>,
+    atom_name: Option<Option<AtomName>>,
+    residue_name: Option<ResidueName>,
+    chain_id: Option<ChainId>,
+    chain_error: Option<String>,
+    seq_id: Option<i32>,
+    seq_error: Option<String>,
+    x: Option<f32>,
+    x_error: Option<String>,
+    y: Option<f32>,
+    y_error: Option<String>,
+    z: Option<f32>,
+    z_error: Option<String>,
+    keep_altloc: bool,
+    keep_model: bool,
+}
+
+impl Default for AtomRow {
+    fn default() -> Self {
+        Self {
+            group_is_atom: None,
+            atom_name: None,
+            residue_name: None,
+            chain_id: None,
+            chain_error: None,
+            seq_id: None,
+            seq_error: None,
+            x: None,
+            x_error: None,
+            y: None,
+            y_error: None,
+            z: None,
+            z_error: None,
+            keep_altloc: true,
+            keep_model: true,
+        }
+    }
 }
 
 impl AtomRow {
@@ -244,38 +234,72 @@ impl AtomRow {
         idx_cartn_z: Option<usize>,
         idx_label_alt_id: Option<usize>,
         idx_model: Option<usize>,
-    ) -> Result<(), MmCifError> {
+    ) {
         if Some(index) == idx_group_pdb {
-            self.group_pdb = Some(token.to_string());
+            self.group_is_atom = Some(token == "ATOM");
         }
         if Some(index) == idx_label_atom_id {
-            self.label_atom_id = Some(token.to_string());
+            self.atom_name = Some(AtomName::from_label_atom_id(token));
         }
         if Some(index) == idx_label_comp_id {
-            self.label_comp_id = Some(token.to_string());
+            self.residue_name = Some(ResidueName::from_label_comp_id(token));
         }
         if Some(index) == idx_label_asym_id {
-            self.label_asym_id = Some(token.to_string());
+            match ChainId::from_label_asym_id(token) {
+                Some(id) => self.chain_id = Some(id),
+                None => self.chain_error = Some(token.to_string()),
+            }
         }
         if Some(index) == idx_label_seq_id {
-            self.label_seq_id = Some(token.to_string());
+            match parse_i32(token) {
+                Ok(v) => self.seq_id = Some(v),
+                Err(err) => {
+                    self.seq_error = Some(match err {
+                        MmCifError::Parse(msg) => msg,
+                        other => other.to_string(),
+                    })
+                }
+            }
         }
         if Some(index) == idx_cartn_x {
-            self.cartn_x = Some(token.to_string());
+            match parse_f32(token) {
+                Ok(v) => self.x = Some(v),
+                Err(err) => {
+                    self.x_error = Some(match err {
+                        MmCifError::Parse(msg) => msg,
+                        other => other.to_string(),
+                    })
+                }
+            }
         }
         if Some(index) == idx_cartn_y {
-            self.cartn_y = Some(token.to_string());
+            match parse_f32(token) {
+                Ok(v) => self.y = Some(v),
+                Err(err) => {
+                    self.y_error = Some(match err {
+                        MmCifError::Parse(msg) => msg,
+                        other => other.to_string(),
+                    })
+                }
+            }
         }
         if Some(index) == idx_cartn_z {
-            self.cartn_z = Some(token.to_string());
+            match parse_f32(token) {
+                Ok(v) => self.z = Some(v),
+                Err(err) => {
+                    self.z_error = Some(match err {
+                        MmCifError::Parse(msg) => msg,
+                        other => other.to_string(),
+                    })
+                }
+            }
         }
         if Some(index) == idx_label_alt_id {
-            self.label_alt_id = Some(token.to_string());
+            self.keep_altloc = token == "." || token == "A" || token == "?";
         }
         if Some(index) == idx_model {
-            self.model_num = Some(token.to_string());
+            self.keep_model = token == "1" || token == "1.0";
         }
-        Ok(())
     }
 
     fn emit(
@@ -283,28 +307,24 @@ impl AtomRow {
         model: &mut Model,
         chain_index: &mut HashMap<ChainId, usize>,
     ) -> Result<(), MmCifError> {
-        let group = match &self.group_pdb {
-            Some(val) => val.as_str(),
+        let keep_atom = match self.group_is_atom {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.group_PDB")),
         };
-        if group != "ATOM" {
+        if !keep_atom {
             return Ok(());
         }
 
-        if let Some(model_num) = &self.model_num {
-            if model_num != "1" && model_num != "1.0" {
-                return Ok(());
-            }
+        if !self.keep_model {
+            return Ok(());
         }
 
-        if let Some(alt_id) = &self.label_alt_id {
-            if alt_id != "." && alt_id != "A" && alt_id != "?" {
-                return Ok(());
-            }
+        if !self.keep_altloc {
+            return Ok(());
         }
 
-        let atom_name = match &self.label_atom_id {
-            Some(val) => AtomName::from_label_atom_id(val.as_str()),
+        let atom_name = match self.atom_name {
+            Some(name) => name,
             None => return Err(MmCifError::MissingField("_atom_site.label_atom_id")),
         };
         let atom_name = match atom_name {
@@ -312,32 +332,46 @@ impl AtomRow {
             None => return Ok(()),
         };
 
-        let residue_name = match &self.label_comp_id {
-            Some(val) => ResidueName::from_label_comp_id(val.as_str()),
+        let residue_name = match self.residue_name {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.label_comp_id")),
         };
 
-        let chain_id = match &self.label_asym_id {
-            Some(val) => ChainId::from_label_asym_id(val)
-                .ok_or_else(|| MmCifError::InvalidChainId(val.clone()))?,
+        if let Some(id) = &self.chain_error {
+            return Err(MmCifError::InvalidChainId(id.clone()));
+        }
+        let chain_id = match self.chain_id {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.label_asym_id")),
         };
 
-        let seq_id = match &self.label_seq_id {
-            Some(val) => parse_i32(val)?,
+        if let Some(err) = &self.seq_error {
+            return Err(MmCifError::Parse(err.clone()));
+        }
+        let seq_id = match self.seq_id {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.label_seq_id")),
         };
 
-        let x = match &self.cartn_x {
-            Some(val) => parse_f32(val)?,
+        if let Some(err) = &self.x_error {
+            return Err(MmCifError::Parse(err.clone()));
+        }
+        let x = match self.x {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.Cartn_x")),
         };
-        let y = match &self.cartn_y {
-            Some(val) => parse_f32(val)?,
+        if let Some(err) = &self.y_error {
+            return Err(MmCifError::Parse(err.clone()));
+        }
+        let y = match self.y {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.Cartn_y")),
         };
-        let z = match &self.cartn_z {
-            Some(val) => parse_f32(val)?,
+        if let Some(err) = &self.z_error {
+            return Err(MmCifError::Parse(err.clone()));
+        }
+        let z = match self.z {
+            Some(val) => val,
             None => return Err(MmCifError::MissingField("_atom_site.Cartn_z")),
         };
 
@@ -483,7 +517,7 @@ impl<R: BufRead> Tokenizer<R> {
             while self.pos < bytes.len() && bytes[self.pos] != quote {
                 self.pos += 1;
             }
-            let token = String::from_utf8_lossy(&bytes[start..self.pos]).to_string();
+            let token = bytes_to_string(&bytes[start..self.pos]);
             if self.pos < bytes.len() {
                 self.pos += 1;
             }
@@ -493,9 +527,15 @@ impl<R: BufRead> Tokenizer<R> {
         let start = self.pos;
         let end = find_token_end(bytes, start);
         self.pos = end;
-        let token = String::from_utf8_lossy(&bytes[start..end]).to_string();
+        let token = bytes_to_string(&bytes[start..end]);
         Ok(token)
     }
+}
+
+#[inline]
+fn bytes_to_string(bytes: &[u8]) -> String {
+    // Source is a valid UTF-8 line buffer; token boundaries are ASCII delimiters.
+    unsafe { std::str::from_utf8_unchecked(bytes).to_owned() }
 }
 
 #[inline]
@@ -505,37 +545,73 @@ fn is_delim(ch: u8) -> bool {
 
 #[inline]
 fn find_token_end(bytes: &[u8], start: usize) -> usize {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     {
-        unsafe {
-            return find_token_end_avx2(bytes, start);
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        unsafe {
-            return find_token_end_neon(bytes, start);
-        }
-    }
-
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon")
-    )))]
-    {
-        let mut i = start;
-        while i < bytes.len() {
-            if is_delim(bytes[i]) {
-                return i;
+        if has_avx2() {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                return find_token_end_avx2(bytes, start);
             }
-            i += 1;
         }
-        bytes.len()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_neon() {
+            // SAFETY: guarded by runtime CPU feature detection.
+            unsafe {
+                return find_token_end_neon(bytes, start);
+            }
+        }
+    }
+
+    find_token_end_scalar(bytes, start)
+}
+
+#[inline]
+fn find_token_end_scalar(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if is_delim(bytes[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2() -> bool {
+    static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
+    match AVX2_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx2");
+            AVX2_STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn has_neon() -> bool {
+    static NEON_STATE: AtomicU8 = AtomicU8::new(0);
+    match NEON_STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let detected = std::arch::is_aarch64_feature_detected!("neon");
+            NEON_STATE.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+            detected
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[inline]
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn find_token_end_avx2(bytes: &[u8], start: usize) -> usize {
@@ -572,7 +648,7 @@ unsafe fn find_token_end_avx2(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline]
 #[allow(unsafe_op_in_unsafe_fn)]

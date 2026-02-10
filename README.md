@@ -1,9 +1,9 @@
 # Kira mmCIF
 
-Low-level, streaming mmCIF parser focused on protein coordinates. The crate reads `_atom_site` data and exposes a stable, Gemmi-inspired API with a deterministic, protein-oriented data contract.
+Low-level parser for protein-focused CIF data. The crate reads `_atom_site` from text mmCIF and BinaryCIF (`.bcif`) and exposes a stable, Gemmi-inspired API with a deterministic, protein-oriented data contract.
 
 Scope (by design):
-- Reads mmCIF (STAR/CIF) files.
+- Reads mmCIF (STAR/CIF) and BinaryCIF (`.bcif`) files.
 - Extracts ATOM records from `_atom_site` only.
 - Single model (MODEL 1).
 - AltLoc handling: accepts `.` or `A`, ignores others.
@@ -16,13 +16,20 @@ Scope (by design):
 ```rust
 use kira_mmcif::{read_structure, MmCifError, Structure};
 
-let structure: Structure = read_structure("input.cif")?;
+let structure: Structure = read_structure("input.cif")?;   // mmCIF
+let structure: Structure = read_structure("input.bcif")?;  // BinaryCIF
 ```
 
-Signature:
+Also available:
 
 ```rust
-pub fn read_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError>;
+use kira_mmcif::{
+    read_bcif_structure, read_mmcif_structure, read_structure_with_format, StructureFormat,
+};
+
+let mmcif = read_mmcif_structure("input.cif")?;
+let bcif = read_bcif_structure("input.bcif")?;
+let forced = read_structure_with_format("input.dat", StructureFormat::Bcif)?;
 ```
 
 ## Installation
@@ -152,6 +159,8 @@ pub enum MmCifError {
     MissingField(&'static str),
     InvalidChainId(String),
     InvalidModelCount(usize),
+    UnsupportedFormat(String),
+    UnsupportedEncoding(String),
 }
 ```
 

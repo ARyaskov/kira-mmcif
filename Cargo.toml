@@ -1,12 +1,12 @@
 [package]
 name = "kira-mmcif"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Low-level, streaming mmCIF parser focused on protein coordinates."
 repository = "https://github.com/ARyaskov/kira-mmcif"
 keywords = ["bioinformatics", "mmcif", "gemmy", "proteins", "proteomics"]
-categories = ["science"]
+categories = ["science", "science:bioinformatics"]
 
 [dependencies]
 smallvec = "1.13"

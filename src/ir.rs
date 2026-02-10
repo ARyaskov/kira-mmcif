@@ -37,11 +37,11 @@ pub struct ChainIR {
 }
 
 impl TryFrom<&Structure> for ProteinIR {
-    type Error = crate::parser::MmCifError;
+    type Error = crate::error::MmCifError;
 
     fn try_from(structure: &Structure) -> Result<Self, Self::Error> {
         if structure.models.len() != 1 {
-            return Err(crate::parser::MmCifError::InvalidModelCount(
+            return Err(crate::error::MmCifError::InvalidModelCount(
                 structure.models.len(),
             ));
         }
