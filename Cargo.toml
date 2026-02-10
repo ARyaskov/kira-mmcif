@@ -6,7 +6,7 @@ license = "MIT"
 description = "Low-level, streaming mmCIF parser focused on protein coordinates."
 repository = "https://github.com/ARyaskov/kira-mmcif"
 keywords = ["bioinformatics", "mmcif", "gemmy", "proteins", "proteomics"]
-categories = ["science", "science:bioinformatics"]
+categories = ["science", "science::bioinformatics", "science::bioinformatics::proteomics"]
 
 [dependencies]
 smallvec = "1.13"
