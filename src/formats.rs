@@ -4,6 +4,8 @@ use crate::model::Structure;
 use crate::parser;
 use std::fs::File;
 use std::io::BufReader;
+#[cfg(feature = "gzip")]
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,17 +38,62 @@ pub fn read_structure_with_format<P: AsRef<Path>>(
 }
 
 pub fn read_mmcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
+    let path = path.as_ref();
+    if is_gzipped(path) {
+        #[cfg(feature = "gzip")]
+        {
+            let file = File::open(path)?;
+            let decoder = flate2::read::GzDecoder::new(file);
+            let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, decoder);
+            return parser::parse_structure(reader);
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            return Err(MmCifError::UnsupportedFormat(
+                "gzip support not enabled (build with feature `gzip`)".to_string(),
+            ));
+        }
+    }
     let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, file);
     parser::parse_structure(reader)
 }
 
 pub fn read_bcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
+    let path = path.as_ref();
+    if is_gzipped(path) {
+        #[cfg(feature = "gzip")]
+        {
+            let file = File::open(path)?;
+            let mut decoder = flate2::read::GzDecoder::new(file);
+            let mut bytes = Vec::new();
+            decoder.read_to_end(&mut bytes)?;
+            return bcif::read_bcif_bytes(&bytes);
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            return Err(MmCifError::UnsupportedFormat(
+                "gzip support not enabled (build with feature `gzip`)".to_string(),
+            ));
+        }
+    }
     bcif::read_bcif_structure(path)
 }
 
+fn is_gzipped(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case("gz"))
+        .unwrap_or(false)
+}
+
 fn detect_format(path: &Path) -> Option<StructureFormat> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let probe = if is_gzipped(path) {
+        path.file_stem().map(Path::new).map(|p| p.to_path_buf())
+    } else {
+        None
+    };
+    let target = probe.as_deref().unwrap_or(path);
+    let ext = target.extension()?.to_string_lossy().to_ascii_lowercase();
     match ext.as_str() {
         "cif" | "mmcif" => Some(StructureFormat::Mmcif),
         "bcif" => Some(StructureFormat::Bcif),

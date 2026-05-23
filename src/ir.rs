@@ -1,6 +1,7 @@
-use crate::model::{AtomName, Structure};
+use crate::model::{AtomName, ChainId, Structure};
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProteinIR {
     pub atoms: AtomSoA,
     pub residues: Vec<ResidueIR>,
@@ -8,6 +9,7 @@ pub struct ProteinIR {
 }
 
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AtomSoA {
     pub x: Vec<f32>,
     pub y: Vec<f32>,
@@ -17,23 +19,33 @@ pub struct AtomSoA {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResidueIR {
-    pub chain_id: u8,
+    pub chain_id: ChainId,
     pub residue_name: u8,
+    /// Original `label_seq_id`. `i32::MIN` reserved for missing (`.`).
     pub residue_number: i32,
     pub atom_offset: u32,
-    pub atom_count: u8,
+    pub atom_count: u32,
     pub has_n: bool,
     pub has_ca: bool,
     pub has_c: bool,
     pub has_o: bool,
 }
 
+/// Half-open residue range `[residue_start, residue_end)` for a chain.
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainIR {
-    pub chain_id: u8,
+    pub chain_id: ChainId,
     pub residue_start: u32,
     pub residue_end: u32,
+}
+
+impl ChainIR {
+    pub fn residue_count(&self) -> u32 {
+        self.residue_end.saturating_sub(self.residue_start)
+    }
 }
 
 impl TryFrom<&Structure> for ProteinIR {
@@ -51,7 +63,7 @@ impl TryFrom<&Structure> for ProteinIR {
         let mut chains = Vec::new();
 
         for chain in &model.chains {
-            let chain_id = chain.id.as_u8();
+            let chain_id = chain.id;
             let residue_start = residues.len() as u32;
 
             for residue in &chain.residues {
@@ -76,11 +88,11 @@ impl TryFrom<&Structure> for ProteinIR {
                     }
                 }
 
-                let atom_count = (atoms.x.len() as u32 - atom_offset) as u8;
+                let atom_count = atoms.x.len() as u32 - atom_offset;
                 residues.push(ResidueIR {
                     chain_id,
                     residue_name: residue.name.as_u8(),
-                    residue_number: residue.seq_id,
+                    residue_number: residue.seq_id.unwrap_or(i32::MIN),
                     atom_offset,
                     atom_count,
                     has_n,
@@ -90,16 +102,10 @@ impl TryFrom<&Structure> for ProteinIR {
                 });
             }
 
-            let residue_end = if residues.is_empty() {
-                residue_start
-            } else {
-                residues.len() as u32 - 1
-            };
-
             chains.push(ChainIR {
                 chain_id,
                 residue_start,
-                residue_end,
+                residue_end: residues.len() as u32,
             });
         }
 
