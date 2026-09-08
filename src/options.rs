@@ -1,0 +1,135 @@
+use crate::model::{AtomName, Structure};
+
+/// Which model(s) to keep when the input contains more than one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelSelect {
+    /// Keep only the first model that appears in the file, whatever its number.
+    ///
+    /// This is the default and matches what most analysis tools do. Files that
+    /// number models from `0`, or that contain a single model numbered `7`, are
+    /// read correctly.
+    #[default]
+    First,
+    /// Keep only the model with this `pdbx_PDB_model_num` (PDB `MODEL` serial).
+    Number(i32),
+    /// Keep every model. [`crate::ProteinIR`] still requires exactly one.
+    All,
+}
+
+/// Which atoms to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AtomSet {
+    /// `N`, `CA`, `C`, `O`.
+    #[default]
+    Backbone,
+    /// Backbone plus `CB`.
+    BackboneCb,
+    /// Backbone plus `CB` and `OXT`.
+    BackboneCbOxt,
+}
+
+impl AtomSet {
+    #[inline]
+    pub fn accepts(self, name: AtomName) -> bool {
+        match self {
+            Self::Backbone => {
+                matches!(name, AtomName::N | AtomName::CA | AtomName::C | AtomName::O)
+            }
+            Self::BackboneCb => matches!(
+                name,
+                AtomName::N | AtomName::CA | AtomName::C | AtomName::O | AtomName::CB
+            ),
+            Self::BackboneCbOxt => true,
+        }
+    }
+}
+
+/// Reader configuration.
+///
+/// `#[non_exhaustive]`: construct with [`ReadOptions::default`] or
+/// [`ReadOptions::strict`] and adjust fields.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ReadOptions {
+    /// Skip malformed rows instead of failing the whole file. Skipped rows are
+    /// reported through [`ParsedStructure::warnings`]. Defaults to `true`,
+    /// which is how gemmi and biotite behave.
+    pub lenient: bool,
+    /// Which model to keep. Defaults to [`ModelSelect::First`].
+    pub model: ModelSelect,
+    /// Which atoms to keep. Defaults to [`AtomSet::Backbone`].
+    pub atoms: AtomSet,
+    /// Keep `HETATM` rows that belong to a polymer (numeric `label_seq_id` and
+    /// a component id with a standard parent, e.g. `MSE`, `SEP`, `PTR`).
+    /// Defaults to `true`; without it every selenomethionine or phosphorylated
+    /// residue leaves a hole in the chain.
+    pub include_polymer_hetatm: bool,
+    /// Map modified components onto their standard parent (`MSE` -> `MET`).
+    /// When `false`, modified components become [`crate::ResidueName::UNK`].
+    /// Defaults to `true`.
+    pub map_modified_residues: bool,
+    /// Cap on collected warnings. Further problems are still handled, just not
+    /// recorded. Defaults to 256.
+    pub max_warnings: usize,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            lenient: true,
+            model: ModelSelect::First,
+            atoms: AtomSet::Backbone,
+            include_polymer_hetatm: true,
+            map_modified_residues: true,
+            max_warnings: 256,
+        }
+    }
+}
+
+impl ReadOptions {
+    /// Fail on the first malformed row instead of skipping it.
+    pub fn strict() -> Self {
+        Self {
+            lenient: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn lenient(mut self, value: bool) -> Self {
+        self.lenient = value;
+        self
+    }
+
+    pub fn model(mut self, value: ModelSelect) -> Self {
+        self.model = value;
+        self
+    }
+
+    pub fn atoms(mut self, value: AtomSet) -> Self {
+        self.atoms = value;
+        self
+    }
+
+    pub fn include_polymer_hetatm(mut self, value: bool) -> Self {
+        self.include_polymer_hetatm = value;
+        self
+    }
+
+    pub fn map_modified_residues(mut self, value: bool) -> Self {
+        self.map_modified_residues = value;
+        self
+    }
+}
+
+/// A structure plus everything the reader had to work around to produce it.
+#[derive(Debug, Clone)]
+pub struct ParsedStructure {
+    pub structure: Structure,
+    pub warnings: Vec<crate::error::Warning>,
+}
+
+impl ParsedStructure {
+    pub fn into_structure(self) -> Structure {
+        self.structure
+    }
+}

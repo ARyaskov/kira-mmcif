@@ -1,0 +1,212 @@
+//! Reader for the legacy fixed-column PDB format.
+//!
+//! Molecular-dynamics packages, docking suites, ColabFold and most structure
+//! viewers still emit `.pdb` / `.ent`, so a coordinate reader that only speaks
+//! mmCIF cannot be dropped into an existing pipeline. Only the coordinate
+//! records are interpreted: `MODEL`, `ATOM`, `HETATM`, `ENDMDL` and `END`.
+
+use std::io::BufRead;
+
+use crate::builder::{AtomRecord, StructureBuilder};
+use crate::error::MmCifError;
+use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::numeric::{parse_f32, parse_hybrid36, parse_i32, trim_ascii};
+use crate::options::{ParsedStructure, ReadOptions};
+use crate::residues::standard_parent_bytes;
+
+/// Byte ranges of the PDB v3.3 coordinate record, zero-based and half-open.
+const NAME: (usize, usize) = (12, 16);
+const ALTLOC: usize = 16;
+const RES_NAME: (usize, usize) = (17, 20);
+const CHAIN_ID: usize = 21;
+const RES_SEQ: (usize, usize) = (22, 26);
+const I_CODE: usize = 26;
+const X: (usize, usize) = (30, 38);
+const Y: (usize, usize) = (38, 46);
+const Z: (usize, usize) = (46, 54);
+const OCCUPANCY: (usize, usize) = (54, 60);
+const B_FACTOR: (usize, usize) = (60, 66);
+const SEG_ID: (usize, usize) = (72, 76);
+
+pub(crate) fn parse_pdb<R: BufRead>(
+    mut reader: R,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let opts = opts.clone();
+    let mut builder = StructureBuilder::new(opts.clone());
+    let mut line = Vec::with_capacity(128);
+    let mut line_no = 0u64;
+    let mut model_num = 1i32;
+    let mut saw_coordinates = false;
+    let mut saw_any = false;
+
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        line_no += 1;
+        let record = trim_eol(&line);
+        if record.is_empty() {
+            continue;
+        }
+        saw_any = true;
+
+        if record.len() >= 5 && record[..5].eq_ignore_ascii_case(b"MODEL") {
+            model_num = field(record, (10, 14))
+                .and_then(parse_i32)
+                .or_else(|| field(record, (6, record.len().min(80))).and_then(parse_i32))
+                .unwrap_or(model_num);
+            continue;
+        }
+        if record.len() >= 6 && record[..6].eq_ignore_ascii_case(b"ENDMDL") {
+            model_num = model_num.saturating_add(1);
+            continue;
+        }
+
+        let het = if record.len() >= 6 && record[..6].eq_ignore_ascii_case(b"HETATM") {
+            true
+        } else if record.len() >= 4 && record[..4].eq_ignore_ascii_case(b"ATOM") {
+            false
+        } else {
+            continue;
+        };
+
+        // A truncated coordinate record cannot carry a z coordinate.
+        if record.len() < Z.1 {
+            report(&mut builder, &opts, line_no, "truncated coordinate record")?;
+            continue;
+        }
+        saw_coordinates = true;
+
+        if het && !opts.include_polymer_hetatm {
+            continue;
+        }
+
+        let Some(name) = AtomName::from_label_atom_id_bytes(&record[NAME.0..NAME.1]) else {
+            continue;
+        };
+        if !opts.atoms.accepts(name) {
+            continue;
+        }
+
+        let comp_bytes = trim_ascii(&record[RES_NAME.0..RES_NAME.1]);
+        let parent = standard_parent_bytes(comp_bytes);
+        if het && parent.is_none() {
+            continue;
+        }
+        let comp_id = CompId::truncating(comp_bytes);
+
+        let chain_bytes = trim_ascii(&record[CHAIN_ID..CHAIN_ID + 1]);
+        let chain_id = if chain_bytes.is_empty() {
+            // Some writers leave chainID blank and put the chain in segID.
+            ChainId::from_bytes(trim_ascii(field_or_empty(record, SEG_ID)))
+                .unwrap_or(ChainId::EMPTY)
+        } else {
+            ChainId::from_bytes(chain_bytes).unwrap_or(ChainId::EMPTY)
+        };
+
+        // Residue numbers above 9999 are written in hybrid-36 by CCTBX, phenix
+        // and OpenMM.
+        let seq_id = parse_hybrid36(&record[RES_SEQ.0..RES_SEQ.1], 4);
+
+        let ins_code = match record.get(I_CODE).copied() {
+            Some(c) if c != b' ' && c != b'.' && c != b'?' => Some(c),
+            _ => None,
+        };
+        let altloc = match record.get(ALTLOC).copied() {
+            Some(c) if c != b' ' && c != b'.' && c != b'?' => Some(c),
+            _ => None,
+        };
+
+        let (Some(x), Some(y), Some(z)) = (
+            parse_f32(trim_ascii(&record[X.0..X.1])),
+            parse_f32(trim_ascii(&record[Y.0..Y.1])),
+            parse_f32(trim_ascii(&record[Z.0..Z.1])),
+        ) else {
+            report(&mut builder, &opts, line_no, "unreadable coordinates")?;
+            continue;
+        };
+
+        let occupancy = field(record, OCCUPANCY).and_then(parse_f32).unwrap_or(1.0);
+        let b_factor = field(record, B_FACTOR).and_then(parse_f32).unwrap_or(0.0);
+
+        let residue_name = if opts.map_modified_residues {
+            parent.unwrap_or(ResidueName::UNK)
+        } else {
+            ResidueName::from_label_comp_id_bytes(comp_bytes)
+        };
+
+        builder.push(AtomRecord {
+            model_num,
+            asym_id: chain_id,
+            auth_asym_id: chain_id,
+            comp_id,
+            residue_name,
+            seq_id,
+            auth_seq_id: seq_id,
+            ins_code,
+            het,
+            name,
+            altloc,
+            x,
+            y,
+            z,
+            occupancy,
+            b_factor,
+        });
+    }
+
+    if !saw_any {
+        return Err(MmCifError::parse("empty or non-PDB input"));
+    }
+    if !saw_coordinates {
+        return Err(MmCifError::MissingField("ATOM/HETATM"));
+    }
+
+    let (structure, warnings) = builder.finish();
+    Ok(ParsedStructure {
+        structure,
+        warnings,
+    })
+}
+
+fn report(
+    builder: &mut StructureBuilder,
+    opts: &ReadOptions,
+    line: u64,
+    message: &'static str,
+) -> Result<(), MmCifError> {
+    if opts.lenient {
+        builder.warn(Some(line), message);
+        Ok(())
+    } else {
+        Err(MmCifError::parse_at(line, message))
+    }
+}
+
+#[inline]
+fn field(record: &[u8], range: (usize, usize)) -> Option<&[u8]> {
+    if record.len() < range.1 {
+        return None;
+    }
+    let value = trim_ascii(&record[range.0..range.1]);
+    if value.is_empty() { None } else { Some(value) }
+}
+
+#[inline]
+fn field_or_empty(record: &[u8], range: (usize, usize)) -> &[u8] {
+    if record.len() < range.1 {
+        return &[];
+    }
+    &record[range.0..range.1]
+}
+
+#[inline]
+fn trim_eol(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &line[..end]
+}

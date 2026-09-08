@@ -1,177 +1,264 @@
+use crate::builder::{AtomRecord, StructureBuilder};
 use crate::error::MmCifError;
-use crate::model::{Atom, AtomName, Chain, ChainId, Model, Residue, ResidueName, Structure};
-use smallvec::SmallVec;
+use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::numeric::{is_null, parse_f32, parse_i32};
+use crate::options::{ParsedStructure, ReadOptions};
+use crate::residues::standard_parent_bytes;
 use std::io::BufRead;
-use std::sync::OnceLock;
 
 pub(crate) const READ_BUFFER_CAPACITY: usize = 256 * 1024;
 
-pub(crate) fn parse_structure<R: BufRead>(reader: R) -> Result<Structure, MmCifError> {
+pub(crate) fn parse_mmcif<R: BufRead>(
+    reader: R,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let opts = opts.clone();
     let mut tokenizer = Tokenizer::new(reader);
-    let mut structure = Structure::default();
-    structure.models.push(Model::default());
-    let mut saw_atom_site_loop = false;
+    let mut builder = StructureBuilder::new(opts.clone());
+    let mut saw_atom_site = false;
     let mut saw_any_token = false;
+    let mut kv_row = RowAcc::default();
+    let mut kv_active = false;
+    let mut tag_buf: Vec<u8> = Vec::with_capacity(64);
 
-    while let Some(token) = tokenizer.next_token()? {
-        saw_any_token = true;
-        if is_keyword(token, b"loop_") {
-            let atom_site_seen = parse_loop(&mut tokenizer, &mut structure.models[0])?;
-            saw_atom_site_loop |= atom_site_seen;
+    enum Action {
+        Eof,
+        Loop,
+        DataBlock,
+        Item,
+        Other,
+    }
+
+    loop {
+        let action = match tokenizer.next_token()? {
+            None => Action::Eof,
+            Some(token) => {
+                saw_any_token = true;
+                if !token.quoted && eq_ci(token.bytes, b"loop_") {
+                    Action::Loop
+                } else if !token.quoted && starts_with_ci(token.bytes, b"data_") {
+                    Action::DataBlock
+                } else if !token.quoted && token.bytes.first() == Some(&b'_') {
+                    tag_buf.clear();
+                    tag_buf.extend_from_slice(token.bytes);
+                    Action::Item
+                } else {
+                    Action::Other
+                }
+            }
+        };
+
+        match action {
+            Action::Eof => break,
+            Action::Other => {}
+            Action::DataBlock => {
+                // Only the first data block that carries coordinates is read.
+                // Concatenated files would otherwise merge unrelated entries
+                // into one model.
+                if kv_active {
+                    kv_row.emit(&mut builder, None)?;
+                    kv_row = RowAcc::default();
+                    kv_active = false;
+                }
+                if saw_atom_site {
+                    break;
+                }
+            }
+            Action::Loop => {
+                if kv_active {
+                    kv_row.emit(&mut builder, None)?;
+                    kv_row = RowAcc::default();
+                    kv_active = false;
+                }
+                saw_atom_site |= parse_loop(&mut tokenizer, &mut builder, &opts)?;
+            }
+            Action::Item => {
+                // A non-looped `_atom_site.*` item block describes a single
+                // row. Small predicted models and hand-written test files use
+                // this form, which is valid CIF.
+                let line = tokenizer.line();
+                let field = if starts_with_ci(&tag_buf, b"_atom_site.") {
+                    Field::from_tag(&tag_buf)
+                } else {
+                    Field::Ignore
+                };
+                let is_atom_site_item = starts_with_ci(&tag_buf, b"_atom_site.");
+                match tokenizer.next_token()? {
+                    None => break,
+                    Some(value) => {
+                        if is_atom_site_item {
+                            saw_atom_site = true;
+                            kv_active = true;
+                            kv_row.capture(field, value.bytes, &opts, line);
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if kv_active {
+        kv_row.emit(&mut builder, None)?;
     }
 
     if !saw_any_token {
-        return Err(MmCifError::Parse(
-            "empty or non-mmCIF input".into(),
-        ));
+        return Err(MmCifError::parse("empty or non-mmCIF input"));
     }
-    if !saw_atom_site_loop {
+    if !saw_atom_site {
         return Err(MmCifError::MissingField("_atom_site"));
     }
 
-    for chain in &mut structure.models[0].chains {
-        if chain.residues.len() <= 1 {
-            continue;
-        }
-        let mut needs_sort = false;
-        for i in 1..chain.residues.len() {
-            if chain.residues[i - 1].seq_id > chain.residues[i].seq_id {
-                needs_sort = true;
-                break;
-            }
-        }
-        if needs_sort {
-            chain.residues.sort_by_key(|res| res.seq_id);
-        }
+    let (structure, mut warnings) = builder.finish();
+    if structure.atom_count() == 0 {
+        warnings.push(crate::error::Warning {
+            line: None,
+            message: "an _atom_site loop was read but no atom passed the filters".into(),
+        });
     }
-
-    Ok(structure)
+    Ok(ParsedStructure {
+        structure,
+        warnings,
+    })
 }
 
 /// Returns true if the consumed loop was an `_atom_site` loop.
 fn parse_loop<R: BufRead>(
     tokenizer: &mut Tokenizer<R>,
-    model: &mut Model,
+    builder: &mut StructureBuilder,
+    opts: &ReadOptions,
 ) -> Result<bool, MmCifError> {
-    let mut tags: Vec<Vec<u8>> = Vec::new();
-    let mut first_value: Option<Vec<u8>> = None;
+    let mut dispatch: Vec<Field> = Vec::new();
+    let mut tag_count = 0usize;
+    let mut atom_site: Option<bool> = None;
+    let mut first_value: Option<(Vec<u8>, bool)> = None;
 
     while let Some(token) = tokenizer.next_token()? {
-        if !token.is_empty() && token[0] == b'_' {
-            tags.push(token.to_vec());
+        if !token.quoted && token.bytes.first() == Some(&b'_') {
+            if atom_site.is_none() {
+                // Every tag in a CIF loop shares one category, so the first tag
+                // decides whether the loop is worth decoding at all.
+                atom_site = Some(starts_with_ci(token.bytes, b"_atom_site."));
+            }
+            if atom_site == Some(true) {
+                dispatch.push(Field::from_tag(token.bytes));
+            }
+            tag_count += 1;
         } else {
-            first_value = Some(token.to_vec());
+            first_value = Some((token.bytes.to_vec(), token.quoted));
             break;
         }
     }
 
-    if tags.is_empty() {
-        return Err(MmCifError::Parse("loop_ without tags".into()));
+    if tag_count == 0 {
+        return Err(MmCifError::parse_at(tokenizer.line(), "loop_ without tags"));
     }
-
-    let tag_count = tags.len();
-    let atom_site = tags
-        .iter()
-        .any(|t| starts_with_ci(t, b"_atom_site."));
-
-    let dispatch: Vec<Field> = if atom_site {
-        tags.iter().map(|t| Field::from_tag(t)).collect()
-    } else {
-        vec![Field::Ignore; tag_count]
-    };
+    let atom_site = atom_site.unwrap_or(false);
 
     if atom_site {
-        require_field(&dispatch, Field::GroupPdb, "_atom_site.group_PDB")?;
-        require_field(&dispatch, Field::LabelAtomId, "_atom_site.label_atom_id")?;
-        require_field(&dispatch, Field::LabelCompId, "_atom_site.label_comp_id")?;
-        require_field(&dispatch, Field::LabelAsymId, "_atom_site.label_asym_id")?;
-        require_field(&dispatch, Field::LabelSeqId, "_atom_site.label_seq_id")?;
-        require_field(&dispatch, Field::CartnX, "_atom_site.Cartn_x")?;
-        require_field(&dispatch, Field::CartnY, "_atom_site.Cartn_y")?;
-        require_field(&dispatch, Field::CartnZ, "_atom_site.Cartn_z")?;
+        require_columns(&dispatch, tokenizer.line())?;
     }
 
     let mut value_index = 0usize;
-    let mut current = AtomRow::default();
-    let mut chain_cache_pos: Option<usize> = None;
+    let mut row = RowAcc::default();
+    let mut row_line = tokenizer.line();
 
-    // First value (already consumed during the tag-collection phase) is handled
-    // separately so the hot loop below can borrow tokens straight from the
-    // tokenizer without juggling lifetimes.
-    if let Some(value) = first_value.take() {
-        if is_loop_terminator(&value) {
-            tokenizer.push_back(&value);
+    if let Some((value, quoted)) = first_value.take() {
+        if !quoted && is_loop_terminator(&value) {
+            tokenizer.push_back(&value, quoted);
             return Ok(atom_site);
         }
         if atom_site {
-            current.capture(dispatch[0], &value);
+            row.capture(dispatch[0], &value, opts, row_line);
         }
         value_index = 1;
         if value_index == tag_count {
             if atom_site {
-                current.emit(model, &mut chain_cache_pos)?;
+                row.emit(builder, Some(row_line))?;
             }
-            current.reset();
+            row = RowAcc::default();
             value_index = 0;
+            row_line = tokenizer.line();
         }
     }
 
     loop {
-        let token = match tokenizer.next_token()? {
-            Some(tok) => tok,
+        let mut terminator: Option<(Vec<u8>, bool)> = None;
+        match tokenizer.next_token()? {
             None => {
                 if value_index != 0 {
-                    return Err(MmCifError::Parse("incomplete loop row".into()));
+                    if opts.lenient {
+                        builder.warn(Some(tokenizer.line()), "truncated final loop row");
+                    } else {
+                        return Err(MmCifError::parse_at(
+                            tokenizer.line(),
+                            "incomplete loop row",
+                        ));
+                    }
                 }
                 break;
             }
-        };
-
-        if value_index == 0 && is_loop_terminator(token) {
-            // Copy out first because push_back also needs &mut tokenizer.
-            let saved: Vec<u8> = token.to_vec();
-            tokenizer.push_back(&saved);
-            break;
+            Some(token) => {
+                if value_index == 0 && !token.quoted && is_loop_terminator(token.bytes) {
+                    terminator = Some((token.bytes.to_vec(), token.quoted));
+                } else if atom_site && !row.skip_rest {
+                    row.capture(dispatch[value_index], token.bytes, opts, row_line);
+                }
+            }
         }
 
-        if atom_site {
-            current.capture(dispatch[value_index], token);
+        if let Some((bytes, quoted)) = terminator {
+            tokenizer.push_back(&bytes, quoted);
+            break;
         }
 
         value_index += 1;
         if value_index == tag_count {
             if atom_site {
-                current.emit(model, &mut chain_cache_pos)?;
+                row.emit(builder, Some(row_line))?;
             }
-            current.reset();
+            row = RowAcc::default();
             value_index = 0;
+            row_line = tokenizer.line();
         }
     }
 
     Ok(atom_site)
 }
 
-fn require_field(
-    dispatch: &[Field],
-    field: Field,
-    name: &'static str,
-) -> Result<(), MmCifError> {
-    if dispatch.contains(&field) {
-        Ok(())
-    } else {
-        Err(MmCifError::MissingField(name))
+/// The reader needs a name, a component, coordinates, some chain id and some
+/// residue number. Everything else is optional, which lets it read the reduced
+/// `_atom_site` loops written by prediction and docking tools.
+fn require_columns(dispatch: &[Field], line: u64) -> Result<(), MmCifError> {
+    let has = |f: Field| dispatch.contains(&f);
+    if !has(Field::LabelAtomId) {
+        return Err(MmCifError::MissingField("_atom_site.label_atom_id"));
     }
-}
-
-fn is_keyword(token: &[u8], keyword: &[u8]) -> bool {
-    token.eq_ignore_ascii_case(keyword)
+    if !has(Field::LabelCompId) {
+        return Err(MmCifError::MissingField("_atom_site.label_comp_id"));
+    }
+    if !has(Field::CartnX) {
+        return Err(MmCifError::MissingField("_atom_site.Cartn_x"));
+    }
+    if !has(Field::CartnY) {
+        return Err(MmCifError::MissingField("_atom_site.Cartn_y"));
+    }
+    if !has(Field::CartnZ) {
+        return Err(MmCifError::MissingField("_atom_site.Cartn_z"));
+    }
+    if !has(Field::LabelAsymId) && !has(Field::AuthAsymId) {
+        return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
+    }
+    if !has(Field::LabelSeqId) && !has(Field::AuthSeqId) {
+        let _ = line;
+        return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
+    }
+    Ok(())
 }
 
 fn is_loop_terminator(token: &[u8]) -> bool {
-    is_keyword(token, b"loop_")
-        || is_keyword(token, b"stop_")
-        || is_keyword(token, b"global_")
+    eq_ci(token, b"loop_")
+        || eq_ci(token, b"stop_")
+        || eq_ci(token, b"global_")
         || starts_with_ci(token, b"data_")
         || starts_with_ci(token, b"save_")
         || (!token.is_empty() && token[0] == b'_')
@@ -182,7 +269,12 @@ fn starts_with_ci(token: &[u8], prefix: &[u8]) -> bool {
     token.len() >= prefix.len() && token[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[inline]
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Field {
     Ignore,
     GroupPdb,
@@ -195,329 +287,368 @@ enum Field {
     CartnZ,
     LabelAltId,
     ModelNum,
+    AuthAsymId,
+    AuthSeqId,
+    InsCode,
+    Occupancy,
+    BIso,
 }
 
 impl Field {
     fn from_tag(tag: &[u8]) -> Self {
-        // Tags are case-insensitive per CIF spec.
-        if eq_ci(tag, b"_atom_site.group_PDB") {
-            Self::GroupPdb
-        } else if eq_ci(tag, b"_atom_site.label_atom_id") {
-            Self::LabelAtomId
-        } else if eq_ci(tag, b"_atom_site.label_comp_id") {
-            Self::LabelCompId
-        } else if eq_ci(tag, b"_atom_site.label_asym_id") {
-            Self::LabelAsymId
-        } else if eq_ci(tag, b"_atom_site.label_seq_id") {
-            Self::LabelSeqId
-        } else if eq_ci(tag, b"_atom_site.Cartn_x") {
-            Self::CartnX
-        } else if eq_ci(tag, b"_atom_site.Cartn_y") {
-            Self::CartnY
-        } else if eq_ci(tag, b"_atom_site.Cartn_z") {
-            Self::CartnZ
-        } else if eq_ci(tag, b"_atom_site.label_alt_id") {
-            Self::LabelAltId
-        } else if eq_ci(tag, b"_atom_site.pdbx_PDB_model_num") {
-            Self::ModelNum
-        } else {
-            Self::Ignore
+        // CIF tags are case-insensitive.
+        const TABLE: &[(&[u8], Field)] = &[
+            (b"_atom_site.group_PDB", Field::GroupPdb),
+            (b"_atom_site.label_atom_id", Field::LabelAtomId),
+            (b"_atom_site.label_comp_id", Field::LabelCompId),
+            (b"_atom_site.label_asym_id", Field::LabelAsymId),
+            (b"_atom_site.label_seq_id", Field::LabelSeqId),
+            (b"_atom_site.Cartn_x", Field::CartnX),
+            (b"_atom_site.Cartn_y", Field::CartnY),
+            (b"_atom_site.Cartn_z", Field::CartnZ),
+            (b"_atom_site.label_alt_id", Field::LabelAltId),
+            (b"_atom_site.pdbx_PDB_model_num", Field::ModelNum),
+            (b"_atom_site.auth_asym_id", Field::AuthAsymId),
+            (b"_atom_site.auth_seq_id", Field::AuthSeqId),
+            (b"_atom_site.pdbx_PDB_ins_code", Field::InsCode),
+            (b"_atom_site.occupancy", Field::Occupancy),
+            (b"_atom_site.B_iso_or_equiv", Field::BIso),
+        ];
+        for (name, field) in TABLE {
+            if eq_ci(tag, name) {
+                return *field;
+            }
         }
+        Self::Ignore
     }
 }
 
-#[inline]
-fn eq_ci(a: &[u8], b: &[u8]) -> bool {
-    a.eq_ignore_ascii_case(b)
+/// One `_atom_site` row under construction.
+///
+/// Values are parsed as their column arrives, so nothing is copied. Once a
+/// filter rejects the row, `skip_rest` stops all further work on it, which
+/// skips the three coordinate conversions for every side-chain atom and every
+/// ligand row.
+struct RowAcc {
+    het: bool,
+    group_seen: bool,
+    name: Option<AtomName>,
+    altloc: Option<u8>,
+    comp: CompId,
+    comp_seen: bool,
+    parent: Option<ResidueName>,
+    asym: ChainId,
+    asym_seen: bool,
+    auth_asym: ChainId,
+    auth_asym_seen: bool,
+    seq: Option<i32>,
+    seq_seen: bool,
+    auth_seq: Option<i32>,
+    auth_seq_seen: bool,
+    ins: Option<u8>,
+    x: f32,
+    y: f32,
+    z: f32,
+    coords_seen: u8,
+    occupancy: f32,
+    b_factor: f32,
+    model: i32,
+    skip_rest: bool,
+    error: Option<(Option<u64>, String)>,
 }
 
-struct AtomRow {
-    group_is_atom: Option<bool>,
-    atom_name: Option<Option<AtomName>>,
-    residue_name: Option<ResidueName>,
-    chain_id: Option<ChainId>,
-    chain_error: Option<Vec<u8>>,
-    seq_id: Option<Option<i32>>,
-    seq_error: Option<Vec<u8>>,
-    x: Option<f32>,
-    x_error: Option<Vec<u8>>,
-    y: Option<f32>,
-    y_error: Option<Vec<u8>>,
-    z: Option<f32>,
-    z_error: Option<Vec<u8>>,
-    /// Optional columns default to `true`: when the column is missing the row
-    /// is always kept; only an explicit non-`A`/`.`/`?` value drops it.
-    keep_altloc: bool,
-    keep_model: bool,
-}
-
-impl Default for AtomRow {
+impl Default for RowAcc {
     fn default() -> Self {
         Self {
-            group_is_atom: None,
-            atom_name: None,
-            residue_name: None,
-            chain_id: None,
-            chain_error: None,
-            seq_id: None,
-            seq_error: None,
-            x: None,
-            x_error: None,
-            y: None,
-            y_error: None,
-            z: None,
-            z_error: None,
-            keep_altloc: true,
-            keep_model: true,
+            het: false,
+            group_seen: false,
+            name: None,
+            altloc: None,
+            comp: CompId::default(),
+            comp_seen: false,
+            parent: None,
+            asym: ChainId::EMPTY,
+            asym_seen: false,
+            auth_asym: ChainId::EMPTY,
+            auth_asym_seen: false,
+            seq: None,
+            seq_seen: false,
+            auth_seq: None,
+            auth_seq_seen: false,
+            ins: None,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            coords_seen: 0,
+            occupancy: 1.0,
+            b_factor: 0.0,
+            model: 1,
+            skip_rest: false,
+            error: None,
         }
     }
 }
 
-impl AtomRow {
-    fn reset(&mut self) {
-        self.group_is_atom = None;
-        self.atom_name = None;
-        self.residue_name = None;
-        self.chain_id = None;
-        self.chain_error = None;
-        self.seq_id = None;
-        self.seq_error = None;
-        self.x = None;
-        self.x_error = None;
-        self.y = None;
-        self.y_error = None;
-        self.z = None;
-        self.z_error = None;
-        self.keep_altloc = true;
-        self.keep_model = true;
+impl RowAcc {
+    fn fail(&mut self, line: u64, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some((Some(line), message.into()));
+        }
+        self.skip_rest = true;
     }
 
-    fn capture(&mut self, field: Field, token: &[u8]) {
+    fn capture(&mut self, field: Field, token: &[u8], opts: &ReadOptions, line: u64) {
         match field {
             Field::Ignore => {}
-            Field::GroupPdb => self.group_is_atom = Some(token == b"ATOM"),
-            Field::LabelAtomId => {
-                self.atom_name = Some(AtomName::from_label_atom_id_bytes(token));
+            Field::GroupPdb => {
+                self.group_seen = true;
+                if eq_ci(token, b"HETATM") {
+                    self.het = true;
+                } else if !eq_ci(token, b"ATOM") {
+                    self.skip_rest = true;
+                    return;
+                }
+                if self.het && !opts.include_polymer_hetatm {
+                    self.skip_rest = true;
+                }
             }
+            Field::LabelAtomId => match AtomName::from_label_atom_id_bytes(token) {
+                Some(name) if opts.atoms.accepts(name) => self.name = Some(name),
+                // Side chains and everything else leave here, before the
+                // coordinate columns are ever looked at.
+                _ => self.skip_rest = true,
+            },
             Field::LabelCompId => {
-                self.residue_name = Some(ResidueName::from_label_comp_id_bytes(token));
+                self.comp_seen = true;
+                self.comp = CompId::truncating(token);
+                self.parent = standard_parent_bytes(token);
+                if self.group_seen && self.het && self.parent.is_none() {
+                    // A HETATM whose component has no standard parent is a
+                    // ligand, an ion or a water.
+                    self.skip_rest = true;
+                }
             }
             Field::LabelAsymId => match ChainId::from_bytes(token) {
-                Some(id) => self.chain_id = Some(id),
-                None => self.chain_error = Some(token.to_vec()),
+                Some(id) => {
+                    self.asym = id;
+                    self.asym_seen = true;
+                }
+                None => self.fail(
+                    line,
+                    format!("invalid label_asym_id: {}", String::from_utf8_lossy(token)),
+                ),
             },
-            Field::LabelSeqId => match parse_seq_id(token) {
-                Ok(v) => self.seq_id = Some(v),
-                Err(_) => self.seq_error = Some(token.to_vec()),
-            },
+            Field::AuthAsymId => {
+                if let Some(id) = ChainId::from_bytes(token) {
+                    self.auth_asym = id;
+                    self.auth_asym_seen = true;
+                }
+            }
+            Field::LabelSeqId => {
+                self.seq_seen = true;
+                if is_null(token) {
+                    self.seq = None;
+                } else {
+                    match parse_i32(token) {
+                        Some(v) => self.seq = Some(v),
+                        None => self.fail(
+                            line,
+                            format!("invalid label_seq_id: {}", String::from_utf8_lossy(token)),
+                        ),
+                    }
+                }
+            }
+            Field::AuthSeqId => {
+                self.auth_seq_seen = true;
+                self.auth_seq = if is_null(token) {
+                    None
+                } else {
+                    parse_i32(token)
+                };
+            }
+            Field::InsCode => {
+                self.ins = if is_null(token) || token.is_empty() {
+                    None
+                } else {
+                    Some(token[0])
+                };
+            }
             Field::CartnX => match parse_f32(token) {
-                Ok(v) => self.x = Some(v),
-                Err(_) => self.x_error = Some(token.to_vec()),
+                Some(v) => {
+                    self.x = v;
+                    self.coords_seen |= 1;
+                }
+                None => self.fail(
+                    line,
+                    format!("invalid Cartn_x: {}", String::from_utf8_lossy(token)),
+                ),
             },
             Field::CartnY => match parse_f32(token) {
-                Ok(v) => self.y = Some(v),
-                Err(_) => self.y_error = Some(token.to_vec()),
+                Some(v) => {
+                    self.y = v;
+                    self.coords_seen |= 2;
+                }
+                None => self.fail(
+                    line,
+                    format!("invalid Cartn_y: {}", String::from_utf8_lossy(token)),
+                ),
             },
             Field::CartnZ => match parse_f32(token) {
-                Ok(v) => self.z = Some(v),
-                Err(_) => self.z_error = Some(token.to_vec()),
+                Some(v) => {
+                    self.z = v;
+                    self.coords_seen |= 4;
+                }
+                None => self.fail(
+                    line,
+                    format!("invalid Cartn_z: {}", String::from_utf8_lossy(token)),
+                ),
             },
+            Field::Occupancy => {
+                if let Some(v) = parse_f32(token) {
+                    self.occupancy = v;
+                }
+            }
+            Field::BIso => {
+                if let Some(v) = parse_f32(token) {
+                    self.b_factor = v;
+                }
+            }
             Field::LabelAltId => {
-                self.keep_altloc = matches_altloc(token);
+                self.altloc = if is_null(token) || token.is_empty() {
+                    None
+                } else {
+                    Some(token[0])
+                };
             }
             Field::ModelNum => {
-                self.keep_model = matches_first_model(token);
+                if let Some(v) = parse_i32(token) {
+                    self.model = v;
+                }
             }
         }
     }
 
     fn emit(
         &mut self,
-        model: &mut Model,
-        chain_cache_pos: &mut Option<usize>,
+        builder: &mut StructureBuilder,
+        line: Option<u64>,
     ) -> Result<(), MmCifError> {
-        let keep_atom = match self.group_is_atom {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.group_PDB")),
-        };
-        if !keep_atom || !self.keep_model || !self.keep_altloc {
+        if let Some((err_line, message)) = self.error.take() {
+            if builder.options().lenient {
+                builder.warn(err_line.or(line), format!("row skipped: {message}"));
+                return Ok(());
+            }
+            return match err_line {
+                Some(l) => Err(MmCifError::parse_at(l, message)),
+                None => Err(MmCifError::parse(message)),
+            };
+        }
+        if self.skip_rest {
             return Ok(());
         }
-
-        let atom_name = match self.atom_name {
-            Some(name) => name,
-            None => return Err(MmCifError::MissingField("_atom_site.label_atom_id")),
+        let Some(name) = self.name else {
+            return Ok(());
         };
-        let atom_name = match atom_name {
-            Some(name) => name,
-            None => return Ok(()),
-        };
-
-        let residue_name = match self.residue_name {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.label_comp_id")),
-        };
-
-        if let Some(id) = self.chain_error.take() {
-            return Err(MmCifError::InvalidChainId(
-                String::from_utf8_lossy(&id).into_owned(),
-            ));
-        }
-        let chain_id = match self.chain_id {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.label_asym_id")),
-        };
-
-        if let Some(err) = self.seq_error.take() {
-            return Err(MmCifError::Parse(format!(
-                "invalid label_seq_id: {}",
-                String::from_utf8_lossy(&err)
-            )));
-        }
-        let seq_id = match self.seq_id {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.label_seq_id")),
-        };
-
-        if let Some(err) = self.x_error.take() {
-            return Err(MmCifError::Parse(format!(
-                "invalid Cartn_x: {}",
-                String::from_utf8_lossy(&err)
-            )));
-        }
-        let x = match self.x {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.Cartn_x")),
-        };
-
-        if let Some(err) = self.y_error.take() {
-            return Err(MmCifError::Parse(format!(
-                "invalid Cartn_y: {}",
-                String::from_utf8_lossy(&err)
-            )));
-        }
-        let y = match self.y {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.Cartn_y")),
-        };
-
-        if let Some(err) = self.z_error.take() {
-            return Err(MmCifError::Parse(format!(
-                "invalid Cartn_z: {}",
-                String::from_utf8_lossy(&err)
-            )));
-        }
-        let z = match self.z {
-            Some(val) => val,
-            None => return Err(MmCifError::MissingField("_atom_site.Cartn_z")),
-        };
-
-        let chain_pos = locate_or_append_chain(model, chain_id, chain_cache_pos);
-
-        let residues = &mut model.chains[chain_pos].residues;
-        let use_existing = residues
-            .last()
-            .map(|res| res.seq_id == seq_id && res.name == residue_name)
-            .unwrap_or(false);
-
-        if !use_existing {
-            residues.push(Residue {
-                name: residue_name,
-                seq_id,
-                atoms: SmallVec::new(),
+        if !self.comp_seen || self.coords_seen != 7 {
+            let message = "row is missing a component id or a coordinate";
+            if builder.options().lenient {
+                builder.warn(line, message);
+                return Ok(());
+            }
+            return Err(match line {
+                Some(l) => MmCifError::parse_at(l, message),
+                None => MmCifError::parse(message),
             });
         }
 
-        let residue = residues.last_mut().expect("residue exists");
-        residue.atoms.push(Atom {
-            name: atom_name,
-            x,
-            y,
-            z,
-        });
+        let seq_id = if self.seq_seen {
+            self.seq
+        } else {
+            self.auth_seq
+        };
+        let auth_seq_id = if self.auth_seq_seen {
+            self.auth_seq
+        } else {
+            seq_id
+        };
 
+        if self.het {
+            // Polymer membership in mmCIF is exactly "has a numeric
+            // label_seq_id"; ligands, ions and waters carry `.`.
+            if !builder.options().include_polymer_hetatm
+                || seq_id.is_none()
+                || self.parent.is_none()
+            {
+                return Ok(());
+            }
+        }
+
+        let residue_name = if builder.options().map_modified_residues {
+            self.parent.unwrap_or(ResidueName::UNK)
+        } else {
+            ResidueName::from_label_comp_id_bytes(self.comp.as_bytes())
+        };
+
+        let asym_id = if self.asym_seen {
+            self.asym
+        } else {
+            self.auth_asym
+        };
+        let auth_asym_id = if self.auth_asym_seen {
+            self.auth_asym
+        } else {
+            asym_id
+        };
+
+        builder.push(AtomRecord {
+            model_num: self.model,
+            asym_id,
+            auth_asym_id,
+            comp_id: self.comp,
+            residue_name,
+            seq_id,
+            auth_seq_id,
+            ins_code: self.ins,
+            het: self.het,
+            name,
+            altloc: self.altloc,
+            x: self.x,
+            y: self.y,
+            z: self.z,
+            occupancy: self.occupancy,
+            b_factor: self.b_factor,
+        });
         Ok(())
     }
 }
 
-#[inline]
-fn locate_or_append_chain(
-    model: &mut Model,
-    chain_id: ChainId,
-    chain_cache_pos: &mut Option<usize>,
-) -> usize {
-    if let Some(pos) = *chain_cache_pos
-        && pos < model.chains.len()
-        && model.chains[pos].id == chain_id
-    {
-        return pos;
-    }
-    if let Some(pos) = model.chains.iter().rposition(|c| c.id == chain_id) {
-        *chain_cache_pos = Some(pos);
-        return pos;
-    }
-    let pos = model.chains.len();
-    model.chains.push(Chain {
-        id: chain_id,
-        residues: Vec::new(),
-    });
-    *chain_cache_pos = Some(pos);
-    pos
+/// A CIF token plus whether it arrived inside quotes.
+///
+/// The distinction matters: a quoted `'_entry'` or a multi-line `;` block is
+/// data, while a bare `_entry` opens a new item and therefore ends a loop.
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    bytes: &'a [u8],
+    quoted: bool,
 }
 
-#[inline]
-fn matches_altloc(token: &[u8]) -> bool {
-    token == b"." || token == b"A" || token == b"?"
-}
-
-#[inline]
-fn matches_first_model(token: &[u8]) -> bool {
-    // Accept "1", "01", "1.0", "1.00", etc. Any token that numerically parses
-    // to a value approximately equal to 1.
-    let Ok(text) = std::str::from_utf8(token) else {
-        return false;
-    };
-    let trimmed = text.trim();
-    if let Ok(int) = trimmed.parse::<i64>() {
-        return int == 1;
-    }
-    if let Ok(flt) = trimmed.parse::<f64>() {
-        return (flt - 1.0).abs() < 1e-9;
-    }
-    false
-}
-
-fn parse_seq_id(token: &[u8]) -> Result<Option<i32>, MmCifError> {
-    if token == b"." || token == b"?" {
-        return Ok(None);
-    }
-    let text = std::str::from_utf8(token)
-        .map_err(|_| MmCifError::Parse("non-UTF-8 label_seq_id".into()))?;
-    let parsed: i32 = text.parse()?;
-    Ok(Some(parsed))
-}
-
-fn parse_f32(token: &[u8]) -> Result<f32, MmCifError> {
-    if token == b"." || token == b"?" {
-        return Err(MmCifError::Parse("missing float".into()));
-    }
-    let text = std::str::from_utf8(token)
-        .map_err(|_| MmCifError::Parse("non-UTF-8 float".into()))?;
-    let parsed: f32 = text.parse()?;
-    Ok(parsed)
-}
+type ScanFn = unsafe fn(&[u8], usize) -> usize;
 
 /// Byte-level tokenizer for mmCIF text.
 ///
-/// Returns borrowed `&[u8]` slices that live until the next call to
+/// Returns borrowed slices that live until the next call to
 /// [`Tokenizer::next_token`] or [`Tokenizer::push_back`].
 struct Tokenizer<R: BufRead> {
     reader: R,
     line: Vec<u8>,
     line_pos: usize,
+    line_no: u64,
     scratch: Vec<u8>,
     pushback: Vec<u8>,
+    pushback_quoted: bool,
     has_pushback: bool,
+    /// Resolved once, not per token.
+    scan: ScanFn,
 }
 
 impl<R: BufRead> Tokenizer<R> {
@@ -526,22 +657,33 @@ impl<R: BufRead> Tokenizer<R> {
             reader,
             line: Vec::with_capacity(4096),
             line_pos: 0,
+            line_no: 0,
             scratch: Vec::new(),
             pushback: Vec::new(),
+            pushback_quoted: false,
             has_pushback: false,
+            scan: select_scan(),
         }
     }
 
-    fn push_back(&mut self, token: &[u8]) {
+    fn line(&self) -> u64 {
+        self.line_no
+    }
+
+    fn push_back(&mut self, token: &[u8], quoted: bool) {
         self.pushback.clear();
         self.pushback.extend_from_slice(token);
+        self.pushback_quoted = quoted;
         self.has_pushback = true;
     }
 
-    fn next_token(&mut self) -> Result<Option<&[u8]>, MmCifError> {
+    fn next_token(&mut self) -> Result<Option<Token<'_>>, MmCifError> {
         if self.has_pushback {
             self.has_pushback = false;
-            return Ok(Some(&self.pushback));
+            return Ok(Some(Token {
+                bytes: &self.pushback,
+                quoted: self.pushback_quoted,
+            }));
         }
 
         loop {
@@ -549,9 +691,9 @@ impl<R: BufRead> Tokenizer<R> {
                 let ch = self.line[self.line_pos];
                 match ch {
                     b' ' | b'\t' | b'\r' | b'\n' => self.line_pos += 1,
-                    b'#' => {
-                        self.line_pos = self.line.len();
-                    }
+                    // A comment runs to end of line, but only when `#` starts a
+                    // token. `AL#A` is one ordinary token, per the CIF grammar.
+                    b'#' => self.line_pos = self.line.len(),
                     _ => break,
                 }
             }
@@ -563,8 +705,10 @@ impl<R: BufRead> Tokenizer<R> {
                 if n == 0 {
                     return Ok(None);
                 }
+                self.line_no += 1;
 
-                // Semicolon-text block: lines starting with `;` at column 0.
+                // Semicolon text block: `;` in column 0 opens a multi-line
+                // value that ends at the next `;` in column 0.
                 if self.line.first() == Some(&b';') {
                     self.scratch.clear();
                     let body_end = trim_eol(&self.line);
@@ -575,10 +719,12 @@ impl<R: BufRead> Tokenizer<R> {
                         self.line.clear();
                         let n2 = self.reader.read_until(b'\n', &mut self.line)?;
                         if n2 == 0 {
-                            return Err(MmCifError::Parse(
-                                "unterminated semicolon text".into(),
+                            return Err(MmCifError::parse_at(
+                                self.line_no,
+                                "unterminated semicolon text",
                             ));
                         }
+                        self.line_no += 1;
                         if self.line.first() == Some(&b';') {
                             self.line_pos = 1;
                             break;
@@ -589,7 +735,10 @@ impl<R: BufRead> Tokenizer<R> {
                         let end = trim_eol(&self.line);
                         self.scratch.extend_from_slice(&self.line[..end]);
                     }
-                    return Ok(Some(&self.scratch));
+                    return Ok(Some(Token {
+                        bytes: &self.scratch,
+                        quoted: true,
+                    }));
                 }
                 continue;
             }
@@ -598,18 +747,18 @@ impl<R: BufRead> Tokenizer<R> {
         }
     }
 
-    fn read_token_at_pos(&mut self) -> Result<Option<&[u8]>, MmCifError> {
-        let bytes = self.line.as_slice();
+    fn read_token_at_pos(&mut self) -> Result<Option<Token<'_>>, MmCifError> {
         let pos = self.line_pos;
-        let first = bytes[pos];
+        let first = self.line[pos];
 
         if first == b'\'' || first == b'"' {
             let quote = first;
             let body_start = pos + 1;
+            let bytes = self.line.as_slice();
             let mut i = body_start;
-            // CIF rule: a quote closes the string only when followed by
-            // whitespace, end-of-line, or `#` (comment start). Inner quotes
-            // are ordinary characters.
+            // A quote closes the string only when followed by whitespace, end
+            // of line, or `#`. Inner quotes are ordinary characters, so
+            // `'O5'-link'` stays one token.
             while i < bytes.len() {
                 if bytes[i] == quote {
                     let next = bytes.get(i + 1).copied();
@@ -620,18 +769,28 @@ impl<R: BufRead> Tokenizer<R> {
                     if closes {
                         let token_end = i;
                         self.line_pos = i + 1;
-                        return Ok(Some(&self.line[body_start..token_end]));
+                        return Ok(Some(Token {
+                            bytes: &self.line[body_start..token_end],
+                            quoted: true,
+                        }));
                     }
                 }
                 i += 1;
             }
-            return Err(MmCifError::Parse("unterminated quoted string".into()));
+            return Err(MmCifError::parse_at(
+                self.line_no,
+                "unterminated quoted string",
+            ));
         }
 
-        let start = pos;
-        let end = find_token_end(bytes, start);
+        // SAFETY: `self.scan` was chosen by `select_scan` from the features the
+        // running CPU reports, and it is only ever called through this field.
+        let end = unsafe { (self.scan)(&self.line, pos) };
         self.line_pos = end;
-        Ok(Some(&self.line[start..end]))
+        Ok(Some(Token {
+            bytes: &self.line[pos..end],
+            quoted: false,
+        }))
     }
 }
 
@@ -646,36 +805,36 @@ fn trim_eol(line: &[u8]) -> usize {
 
 #[inline]
 fn is_delim(ch: u8) -> bool {
-    ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' || ch == b'#'
+    ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n'
 }
 
-#[inline]
-fn find_token_end(bytes: &[u8], start: usize) -> usize {
+fn select_scan() -> ScanFn {
     #[cfg(target_arch = "x86_64")]
     {
-        if cpu_has_avx512bw() {
-            // SAFETY: guarded by runtime CPU feature detection above.
-            return unsafe { find_token_end_avx512(bytes, start) };
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+        {
+            return find_token_end_avx512;
         }
-        if cpu_has_avx2() {
-            // SAFETY: guarded by runtime CPU feature detection above.
-            return unsafe { find_token_end_avx2(bytes, start) };
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return find_token_end_avx2;
         }
     }
-
     #[cfg(target_arch = "aarch64")]
     {
-        if cpu_has_neon() {
-            // SAFETY: guarded by runtime CPU feature detection above.
-            return unsafe { find_token_end_neon(bytes, start) };
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return find_token_end_neon;
         }
     }
+    find_token_end_scalar
+}
 
-    find_token_end_scalar(bytes, start)
+unsafe fn find_token_end_scalar(bytes: &[u8], start: usize) -> usize {
+    scan_scalar(bytes, start)
 }
 
 #[inline]
-fn find_token_end_scalar(bytes: &[u8], start: usize) -> usize {
+fn scan_scalar(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() {
         if is_delim(bytes[i]) {
@@ -684,30 +843,6 @@ fn find_token_end_scalar(bytes: &[u8], start: usize) -> usize {
         i += 1;
     }
     bytes.len()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn cpu_has_avx2() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn cpu_has_avx512bw() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-    })
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn cpu_has_neon() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::arch::is_aarch64_feature_detected!("neon"))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -721,7 +856,6 @@ unsafe fn find_token_end_avx2(bytes: &[u8], start: usize) -> usize {
     let tab = _mm256_set1_epi8(b'\t' as i8);
     let cr = _mm256_set1_epi8(b'\r' as i8);
     let lf = _mm256_set1_epi8(b'\n' as i8);
-    let hash = _mm256_set1_epi8(b'#' as i8);
 
     while i + 32 <= len {
         // SAFETY: loaded region is fully inside `bytes` (guard above).
@@ -730,11 +864,7 @@ unsafe fn find_token_end_avx2(bytes: &[u8], start: usize) -> usize {
         let m2 = _mm256_cmpeq_epi8(chunk, tab);
         let m3 = _mm256_cmpeq_epi8(chunk, cr);
         let m4 = _mm256_cmpeq_epi8(chunk, lf);
-        let m5 = _mm256_cmpeq_epi8(chunk, hash);
-        let mask = _mm256_or_si256(
-            _mm256_or_si256(_mm256_or_si256(m1, m2), _mm256_or_si256(m3, m4)),
-            m5,
-        );
+        let mask = _mm256_or_si256(_mm256_or_si256(m1, m2), _mm256_or_si256(m3, m4));
         let bits = _mm256_movemask_epi8(mask);
         if bits != 0 {
             return i + bits.trailing_zeros() as usize;
@@ -742,7 +872,7 @@ unsafe fn find_token_end_avx2(bytes: &[u8], start: usize) -> usize {
         i += 32;
     }
 
-    find_token_end_scalar(bytes, i)
+    scan_scalar(bytes, i)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -756,7 +886,6 @@ unsafe fn find_token_end_avx512(bytes: &[u8], start: usize) -> usize {
     let tab = _mm512_set1_epi8(b'\t' as i8);
     let cr = _mm512_set1_epi8(b'\r' as i8);
     let lf = _mm512_set1_epi8(b'\n' as i8);
-    let hash = _mm512_set1_epi8(b'#' as i8);
 
     while i + 64 <= len {
         // SAFETY: loaded region is fully inside `bytes` (guard above).
@@ -765,19 +894,14 @@ unsafe fn find_token_end_avx512(bytes: &[u8], start: usize) -> usize {
         let m2 = _mm512_cmpeq_epi8_mask(chunk, tab);
         let m3 = _mm512_cmpeq_epi8_mask(chunk, cr);
         let m4 = _mm512_cmpeq_epi8_mask(chunk, lf);
-        let m5 = _mm512_cmpeq_epi8_mask(chunk, hash);
-        let mask = m1 | m2 | m3 | m4 | m5;
+        let mask = m1 | m2 | m3 | m4;
         if mask != 0 {
             return i + mask.trailing_zeros() as usize;
         }
         i += 64;
     }
 
-    if cpu_has_avx2() && i + 32 <= len {
-        // SAFETY: AVX2 is available per the runtime check.
-        return unsafe { find_token_end_avx2(bytes, i) };
-    }
-    find_token_end_scalar(bytes, i)
+    scan_scalar(bytes, i)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -791,7 +915,6 @@ unsafe fn find_token_end_neon(bytes: &[u8], start: usize) -> usize {
     let tab = vdupq_n_u8(b'\t');
     let cr = vdupq_n_u8(b'\r');
     let lf = vdupq_n_u8(b'\n');
-    let hash = vdupq_n_u8(b'#');
 
     while i + 16 <= len {
         // SAFETY: loaded region is fully inside `bytes` (guard above).
@@ -800,10 +923,9 @@ unsafe fn find_token_end_neon(bytes: &[u8], start: usize) -> usize {
         let m2 = vceqq_u8(chunk, tab);
         let m3 = vceqq_u8(chunk, cr);
         let m4 = vceqq_u8(chunk, lf);
-        let m5 = vceqq_u8(chunk, hash);
-        let mask = vorrq_u8(vorrq_u8(vorrq_u8(m1, m2), vorrq_u8(m3, m4)), m5);
-        // Nibble-pack movemask: each input byte becomes a 4-bit lane.
-        // trailing_zeros() / 4 gives the byte index of the first delimiter.
+        let mask = vorrq_u8(vorrq_u8(m1, m2), vorrq_u8(m3, m4));
+        // Nibble-pack movemask: each input byte becomes a 4-bit lane, so
+        // trailing_zeros() / 4 is the byte index of the first delimiter.
         let nibble = vshrn_n_u16(vreinterpretq_u16_u8(mask), 4);
         let bits = vget_lane_u64(vreinterpret_u64_u8(nibble), 0);
         if bits != 0 {
@@ -812,5 +934,5 @@ unsafe fn find_token_end_neon(bytes: &[u8], start: usize) -> usize {
         i += 16;
     }
 
-    find_token_end_scalar(bytes, i)
+    scan_scalar(bytes, i)
 }

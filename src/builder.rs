@@ -1,0 +1,298 @@
+//! Shared assembly of [`Structure`] from flat atom records.
+//!
+//! The mmCIF, BinaryCIF and PDB readers all funnel rows through
+//! [`StructureBuilder`], so chain lookup, residue grouping, alternate-location
+//! resolution and model selection behave identically for every input format.
+
+use std::collections::HashMap;
+
+use smallvec::SmallVec;
+
+use crate::error::Warning;
+use crate::model::{
+    Atom, AtomName, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
+};
+use crate::options::{ModelSelect, ReadOptions};
+
+/// One accepted `_atom_site` row, already parsed and filtered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AtomRecord {
+    pub model_num: i32,
+    pub asym_id: ChainId,
+    pub auth_asym_id: ChainId,
+    pub comp_id: CompId,
+    pub residue_name: ResidueName,
+    pub seq_id: Option<i32>,
+    pub auth_seq_id: Option<i32>,
+    pub ins_code: Option<u8>,
+    pub het: bool,
+    pub name: AtomName,
+    pub altloc: Option<u8>,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub occupancy: f32,
+    pub b_factor: f32,
+}
+
+/// Residue identity. Two rows belong to the same residue when every component
+/// matches, which is what the mmCIF dictionary means by a residue and what
+/// gemmi and biotite use.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ResKey {
+    seq_id: Option<i32>,
+    ins_code: Option<u8>,
+    comp_id: CompId,
+}
+
+struct ChainBuild {
+    id: ChainId,
+    auth_id: ChainId,
+    residues: Vec<Residue>,
+    /// Only consulted when the incoming row does not continue `last_key`, i.e.
+    /// once per residue boundary rather than once per atom.
+    index: HashMap<ResKey, u32>,
+    last_key: Option<ResKey>,
+    last_pos: u32,
+}
+
+struct ModelBuild {
+    num: i32,
+    chains: Vec<ChainBuild>,
+    chain_index: HashMap<ChainId, u32>,
+    last_chain: Option<u32>,
+}
+
+pub(crate) struct StructureBuilder {
+    opts: ReadOptions,
+    models: Vec<ModelBuild>,
+    model_index: HashMap<i32, usize>,
+    first_model: Option<i32>,
+    last_model: Option<usize>,
+    warnings: Vec<Warning>,
+    dropped: u64,
+}
+
+impl StructureBuilder {
+    pub(crate) fn new(opts: ReadOptions) -> Self {
+        Self {
+            opts,
+            models: Vec::with_capacity(1),
+            model_index: HashMap::new(),
+            first_model: None,
+            last_model: None,
+            warnings: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    pub(crate) fn options(&self) -> &ReadOptions {
+        &self.opts
+    }
+
+    pub(crate) fn warn(&mut self, line: Option<u64>, message: impl Into<String>) {
+        self.dropped += 1;
+        if self.warnings.len() < self.opts.max_warnings {
+            self.warnings.push(Warning {
+                line,
+                message: message.into(),
+            });
+        }
+    }
+
+    /// True when the row's model number is not wanted. Callers may use this to
+    /// skip work before assembling a full [`AtomRecord`].
+    pub(crate) fn model_accepted(&mut self, model_num: i32) -> bool {
+        match self.opts.model {
+            ModelSelect::All => true,
+            ModelSelect::Number(n) => model_num == n,
+            ModelSelect::First => match self.first_model {
+                Some(first) => model_num == first,
+                None => {
+                    self.first_model = Some(model_num);
+                    true
+                }
+            },
+        }
+    }
+
+    pub(crate) fn push(&mut self, record: AtomRecord) {
+        if !self.model_accepted(record.model_num) {
+            return;
+        }
+        let model_pos = self.model_pos(record.model_num);
+        let model = &mut self.models[model_pos];
+        let chain_pos = model.chain_pos(record.asym_id, record.auth_asym_id);
+        let chain = &mut model.chains[chain_pos as usize];
+
+        let key = ResKey {
+            seq_id: record.seq_id,
+            ins_code: record.ins_code,
+            comp_id: record.comp_id,
+        };
+        let res_pos = chain.residue_pos(key, &record);
+        let residue = &mut chain.residues[res_pos as usize];
+
+        // Alternate locations: the first conformer of a given atom wins. When a
+        // residue is only modelled in conformer B or C, that conformer is kept
+        // rather than dropping the residue, which is what a hard `altloc in
+        // {., A}` filter does.
+        if residue.atoms.iter().any(|a| a.name == record.name) {
+            return;
+        }
+        residue.atoms.push(Atom {
+            name: record.name,
+            altloc: record.altloc,
+            x: record.x,
+            y: record.y,
+            z: record.z,
+            occupancy: record.occupancy,
+            b_factor: record.b_factor,
+        });
+    }
+
+    fn model_pos(&mut self, num: i32) -> usize {
+        if let Some(pos) = self.last_model
+            && self.models[pos].num == num
+        {
+            return pos;
+        }
+        let pos = match self.model_index.get(&num) {
+            Some(&pos) => pos,
+            None => {
+                let pos = self.models.len();
+                self.models.push(ModelBuild {
+                    num,
+                    chains: Vec::new(),
+                    chain_index: HashMap::new(),
+                    last_chain: None,
+                });
+                self.model_index.insert(num, pos);
+                pos
+            }
+        };
+        self.last_model = Some(pos);
+        pos
+    }
+
+    pub(crate) fn finish(mut self) -> (Structure, Vec<Warning>) {
+        if self.dropped > self.warnings.len() as u64 {
+            let extra = self.dropped - self.warnings.len() as u64;
+            self.warnings.push(Warning {
+                line: None,
+                message: format!("{extra} further problems not reported"),
+            });
+        }
+
+        let mut models = Vec::with_capacity(self.models.len());
+        for model in self.models {
+            let mut chains = Vec::with_capacity(model.chains.len());
+            for mut chain in model.chains {
+                sort_residues(&mut chain.residues);
+                chains.push(Chain {
+                    id: chain.id,
+                    auth_id: chain.auth_id,
+                    residues: chain.residues,
+                });
+            }
+            models.push(Model {
+                num: model.num,
+                chains,
+            });
+        }
+        if models.is_empty() {
+            models.push(Model {
+                num: 1,
+                chains: Vec::new(),
+            });
+        }
+        (Structure { models }, self.warnings)
+    }
+}
+
+impl ModelBuild {
+    fn chain_pos(&mut self, id: ChainId, auth_id: ChainId) -> u32 {
+        if let Some(pos) = self.last_chain
+            && self.chains[pos as usize].id == id
+        {
+            return pos;
+        }
+        let pos = match self.chain_index.get(&id) {
+            Some(&pos) => pos,
+            None => {
+                let pos = self.chains.len() as u32;
+                self.chains.push(ChainBuild {
+                    id,
+                    auth_id,
+                    residues: Vec::new(),
+                    index: HashMap::new(),
+                    last_key: None,
+                    last_pos: 0,
+                });
+                self.chain_index.insert(id, pos);
+                pos
+            }
+        };
+        self.last_chain = Some(pos);
+        pos
+    }
+}
+
+impl ChainBuild {
+    fn residue_pos(&mut self, key: ResKey, record: &AtomRecord) -> u32 {
+        // Rows of one residue are contiguous in every well-formed file, so this
+        // is the path that runs once per atom.
+        if self.last_key == Some(key) {
+            return self.last_pos;
+        }
+        let pos = match self.index.get(&key) {
+            // Rows of a residue split across the file (seen in concatenated and
+            // hand-edited files) rejoin the residue they belong to instead of
+            // creating a duplicate.
+            Some(&pos) => pos,
+            None => {
+                let pos = self.residues.len() as u32;
+                self.residues.push(Residue {
+                    name: record.residue_name,
+                    comp_id: record.comp_id,
+                    seq_id: record.seq_id,
+                    auth_seq_id: record.auth_seq_id,
+                    ins_code: record.ins_code,
+                    het: record.het,
+                    atoms: SmallVec::new(),
+                });
+                self.index.insert(key, pos);
+                pos
+            }
+        };
+        self.last_key = Some(key);
+        self.last_pos = pos;
+        pos
+    }
+}
+
+/// Orders residues by `label_seq_id` then insertion code, leaving residues
+/// without a sequence number in file order at the end. The sort is stable and
+/// only runs when the chain is not already ordered.
+fn sort_residues(residues: &mut [Residue]) {
+    if residues.len() <= 1 {
+        return;
+    }
+    let key = |r: &Residue| {
+        (
+            r.seq_id.is_none(),
+            r.seq_id.unwrap_or(0),
+            r.ins_code.unwrap_or(0),
+        )
+    };
+    let mut ordered = true;
+    for i in 1..residues.len() {
+        if key(&residues[i - 1]) > key(&residues[i]) {
+            ordered = false;
+            break;
+        }
+    }
+    if !ordered {
+        residues.sort_by_key(key);
+    }
+}

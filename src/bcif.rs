@@ -1,8 +1,19 @@
-use crate::error::MmCifError;
-use crate::model::{Atom, AtomName, Chain, ChainId, Model, Residue, ResidueName, Structure};
-use smallvec::SmallVec;
+//! BinaryCIF reader.
+//!
+//! Follows the reference decoders in the BinaryCIF specification and in Mol*.
+//! Only the `atom_site` columns the reader actually uses are decoded, and
+//! string columns keep their dictionary instead of being expanded into one
+//! `String` per row.
+
 use std::io::Read;
 use std::path::Path;
+
+use crate::builder::{AtomRecord, StructureBuilder};
+use crate::error::MmCifError;
+use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::numeric::parse_f32 as parse_f32_bytes;
+use crate::options::{ParsedStructure, ReadOptions};
+use crate::residues::standard_parent_bytes;
 
 /// Hard upper bound for a single decoded column (in elements). Decoding an RLE,
 /// IntegerPacking, or other expanding encoding past this limit is treated as a
@@ -17,31 +28,31 @@ const MAX_TRUSTED_LEN: usize = 64;
 /// Hard upper bound on msgpack nesting depth.
 const MAX_MSGPACK_DEPTH: u32 = 64;
 
-pub(crate) fn read_bcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
+pub(crate) fn read_bcif_path<P: AsRef<Path>>(
+    path: P,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
     let mut file = std::fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    parse_bcif(&bytes)
+    parse_bcif(&bytes, opts)
 }
 
-pub(crate) fn read_bcif_bytes(bytes: &[u8]) -> Result<Structure, MmCifError> {
-    parse_bcif(bytes)
-}
-
-fn parse_bcif(bytes: &[u8]) -> Result<Structure, MmCifError> {
+pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStructure, MmCifError> {
+    let opts = opts.clone();
     let mut pos = 0usize;
     let root = parse_msgpack(bytes, &mut pos, 0)?;
     let data_blocks = as_array(
         get_key(&root, "dataBlocks")
-            .ok_or_else(|| MmCifError::Parse("BinaryCIF: missing dataBlocks".into()))?,
+            .ok_or_else(|| MmCifError::parse("BinaryCIF: missing dataBlocks"))?,
         "BinaryCIF.dataBlocks",
     )?;
     let block = data_blocks
         .first()
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: empty dataBlocks".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: empty dataBlocks"))?;
     let categories = as_array(
         get_key(block, "categories")
-            .ok_or_else(|| MmCifError::Parse("BinaryCIF: missing categories".into()))?,
+            .ok_or_else(|| MmCifError::parse("BinaryCIF: missing categories"))?,
         "DataBlock.categories",
     )?;
 
@@ -57,7 +68,7 @@ fn parse_bcif(bytes: &[u8]) -> Result<Structure, MmCifError> {
 
     let row_count = get_key(atom_site, "rowCount")
         .and_then(MpValue::as_usize)
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: atom_site.rowCount is missing".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: atom_site.rowCount is missing"))?;
 
     if row_count > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit("BinaryCIF: rowCount too large"));
@@ -65,7 +76,7 @@ fn parse_bcif(bytes: &[u8]) -> Result<Structure, MmCifError> {
 
     let columns = as_array(
         get_key(atom_site, "columns")
-            .ok_or_else(|| MmCifError::Parse("BinaryCIF: atom_site.columns is missing".into()))?,
+            .ok_or_else(|| MmCifError::parse("BinaryCIF: atom_site.columns is missing"))?,
         "atom_site.columns",
     )?;
 
@@ -74,148 +85,250 @@ fn parse_bcif(bytes: &[u8]) -> Result<Structure, MmCifError> {
         let Some(name) = get_key(column, "name").and_then(MpValue::as_str) else {
             continue;
         };
-        let parsed = decode_column(column, row_count)?;
-        match name {
-            "group_PDB" => decoded.group_pdb = Some(parsed),
-            "label_atom_id" => decoded.label_atom_id = Some(parsed),
-            "label_comp_id" => decoded.label_comp_id = Some(parsed),
-            "label_asym_id" => decoded.label_asym_id = Some(parsed),
-            "label_seq_id" => decoded.label_seq_id = Some(parsed),
-            "Cartn_x" => decoded.cartn_x = Some(parsed),
-            "Cartn_y" => decoded.cartn_y = Some(parsed),
-            "Cartn_z" => decoded.cartn_z = Some(parsed),
-            "label_alt_id" => decoded.label_alt_id = Some(parsed),
-            "pdbx_PDB_model_num" => decoded.model_num = Some(parsed),
-            _ => {}
-        }
+        // Decoding is the expensive part, so a column the reader never looks at
+        // is never decoded. A full `atom_site` category has around twenty
+        // columns and this uses at most eleven of them.
+        let column_name = name;
+        let slot = match name {
+            "group_PDB" => &mut decoded.group_pdb,
+            "label_atom_id" => &mut decoded.label_atom_id,
+            "label_comp_id" => &mut decoded.label_comp_id,
+            "label_asym_id" => &mut decoded.label_asym_id,
+            "label_seq_id" => &mut decoded.label_seq_id,
+            "Cartn_x" => &mut decoded.cartn_x,
+            "Cartn_y" => &mut decoded.cartn_y,
+            "Cartn_z" => &mut decoded.cartn_z,
+            "label_alt_id" => &mut decoded.label_alt_id,
+            "pdbx_PDB_model_num" => &mut decoded.model_num,
+            "auth_asym_id" => &mut decoded.auth_asym_id,
+            "auth_seq_id" => &mut decoded.auth_seq_id,
+            "pdbx_PDB_ins_code" => &mut decoded.ins_code,
+            "occupancy" => &mut decoded.occupancy,
+            "B_iso_or_equiv" => &mut decoded.b_iso,
+            _ => continue,
+        };
+        *slot = Some(decode_column(column, row_count).map_err(|err| match err {
+            // Name the column: "offsets are too short" on its own is not a
+            // diagnosis anybody can act on.
+            MmCifError::Parse(inner) => MmCifError::parse(format!(
+                "BinaryCIF column `{column_name}`: {}",
+                inner.message
+            )),
+            other => other,
+        })?);
     }
+
     decoded.validate_required()?;
-    let view = decoded.as_view()?;
+    build(&decoded, row_count, opts)
+}
 
-    let mut structure = Structure::default();
-    structure.models.push(Model::default());
-    let model = &mut structure.models[0];
-    let mut chain_cache_pos: Option<usize> = None;
+fn build(
+    decoded: &AtomSiteColumns,
+    row_count: usize,
+    opts: ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let mut builder = StructureBuilder::new(opts.clone());
 
-    let mut tmp = String::new();
+    let group = decoded
+        .group_pdb
+        .as_ref()
+        .map(|c| map_column(c, Group::Atom, classify_group))
+        .transpose()?;
+    let atom_name = map_column(
+        decoded.label_atom_id.as_ref().unwrap(),
+        None,
+        AtomName::from_label_atom_id,
+    )?;
+    let comp = map_column(
+        decoded.label_comp_id.as_ref().unwrap(),
+        CompInfo::default(),
+        CompInfo::new,
+    )?;
+    let asym = decoded
+        .label_asym_id
+        .as_ref()
+        .map(|c| map_column(c, ChainId::EMPTY, chain_from_str))
+        .transpose()?;
+    let auth_asym = decoded
+        .auth_asym_id
+        .as_ref()
+        .map(|c| map_column(c, ChainId::EMPTY, chain_from_str))
+        .transpose()?;
+    let altloc = decoded
+        .label_alt_id
+        .as_ref()
+        .map(|c| map_column(c, None, first_char))
+        .transpose()?;
+    let ins_code = decoded
+        .ins_code
+        .as_ref()
+        .map(|c| map_column(c, None, first_char))
+        .transpose()?;
+
+    let seq_id = decoded
+        .label_seq_id
+        .as_ref()
+        .map(|c| to_opt_i32(c, row_count))
+        .transpose()?;
+    let auth_seq_id = decoded
+        .auth_seq_id
+        .as_ref()
+        .map(|c| to_opt_i32(c, row_count))
+        .transpose()?;
+    let x = to_f32(decoded.cartn_x.as_ref().unwrap(), row_count)?;
+    let y = to_f32(decoded.cartn_y.as_ref().unwrap(), row_count)?;
+    let z = to_f32(decoded.cartn_z.as_ref().unwrap(), row_count)?;
+    let occupancy = decoded
+        .occupancy
+        .as_ref()
+        .map(|c| to_f32(c, row_count))
+        .transpose()?;
+    let b_iso = decoded
+        .b_iso
+        .as_ref()
+        .map(|c| to_f32(c, row_count))
+        .transpose()?;
+    let model_num = decoded
+        .model_num
+        .as_ref()
+        .map(|c| to_opt_i32(c, row_count))
+        .transpose()?;
 
     for row in 0..row_count {
-        let group = view.group_pdb.str_at(row, &mut tmp)?;
-        if group != "ATOM" {
+        let het = match group.as_ref().map(|g| g.get(row)) {
+            Some(Group::Hetatm) => true,
+            Some(Group::Other) => continue,
+            _ => false,
+        };
+        if het && !opts.include_polymer_hetatm {
             continue;
         }
 
-        if let Some(model_col) = view.model_num {
-            let model_num = model_col.str_at(row, &mut tmp)?;
-            if !is_first_model(model_num) {
-                continue;
-            }
+        let model = model_num.as_ref().and_then(|m| m[row]).unwrap_or(1);
+        if !builder.model_accepted(model) {
+            continue;
         }
 
-        if let Some(alt_col) = view.label_alt_id {
-            let alt_id = alt_col.str_at(row, &mut tmp)?;
-            if alt_id != "." && alt_id != "A" && alt_id != "?" {
-                continue;
-            }
-        }
-
-        let atom_name_token = view.label_atom_id.str_at(row, &mut tmp)?;
-        let Some(atom_name) = AtomName::from_label_atom_id(atom_name_token) else {
+        let Some(name) = atom_name.get(row) else {
             continue;
         };
-
-        let comp_token = view.label_comp_id.str_at(row, &mut tmp)?;
-        let residue_name = ResidueName::from_label_comp_id(comp_token);
-
-        let chain_token = view.label_asym_id.str_at(row, &mut tmp)?;
-        let chain_id = ChainId::from_label_asym_id(chain_token)
-            .ok_or_else(|| MmCifError::InvalidChainId(chain_token.to_string()))?;
-
-        let seq_id = view.label_seq_id.int_at(row)?;
-
-        let x = view.cartn_x.float_at(row)?;
-        let y = view.cartn_y.float_at(row)?;
-        let z = view.cartn_z.float_at(row)?;
-
-        let chain_pos = locate_or_append_chain(model, chain_id, &mut chain_cache_pos);
-
-        let residues = &mut model.chains[chain_pos].residues;
-        let use_existing = residues
-            .last()
-            .map(|res| res.seq_id == seq_id && res.name == residue_name)
-            .unwrap_or(false);
-
-        if !use_existing {
-            residues.push(Residue {
-                name: residue_name,
-                seq_id,
-                atoms: SmallVec::new(),
-            });
+        if !opts.atoms.accepts(name) {
+            continue;
         }
 
-        let residue = residues.last_mut().expect("residue exists");
-        residue.atoms.push(Atom {
-            name: atom_name,
-            x,
-            y,
-            z,
+        let info = comp.get(row);
+        if het && info.parent.is_none() {
+            continue;
+        }
+
+        let seq = match (&seq_id, &auth_seq_id) {
+            (Some(s), _) => s[row],
+            (None, Some(a)) => a[row],
+            (None, None) => None,
+        };
+        if het && seq.is_none() {
+            continue;
+        }
+        let auth_seq = match &auth_seq_id {
+            Some(a) => a[row],
+            None => seq,
+        };
+
+        let asym_id = match (&asym, &auth_asym) {
+            (Some(a), _) => a.get(row),
+            (None, Some(a)) => a.get(row),
+            (None, None) => ChainId::EMPTY,
+        };
+        let auth_asym_id = match &auth_asym {
+            Some(a) => a.get(row),
+            None => asym_id,
+        };
+
+        let residue_name = if opts.map_modified_residues {
+            info.parent.unwrap_or(ResidueName::UNK)
+        } else {
+            info.exact
+        };
+
+        builder.push(AtomRecord {
+            model_num: model,
+            asym_id,
+            auth_asym_id,
+            comp_id: info.comp,
+            residue_name,
+            seq_id: seq,
+            auth_seq_id: auth_seq,
+            ins_code: ins_code.as_ref().and_then(|c| c.get(row)),
+            het,
+            name,
+            altloc: altloc.as_ref().and_then(|c| c.get(row)),
+            x: x[row],
+            y: y[row],
+            z: z[row],
+            occupancy: occupancy.as_ref().map(|c| c[row]).unwrap_or(1.0),
+            b_factor: b_iso.as_ref().map(|c| c[row]).unwrap_or(0.0),
         });
     }
 
-    for chain in &mut model.chains {
-        if chain.residues.len() <= 1 {
-            continue;
-        }
-        let mut needs_sort = false;
-        for i in 1..chain.residues.len() {
-            if chain.residues[i - 1].seq_id > chain.residues[i].seq_id {
-                needs_sort = true;
-                break;
-            }
-        }
-        if needs_sort {
-            chain.residues.sort_by_key(|res| res.seq_id);
-        }
-    }
-
-    Ok(structure)
+    let (structure, warnings) = builder.finish();
+    Ok(ParsedStructure {
+        structure,
+        warnings,
+    })
 }
 
-#[inline]
-fn locate_or_append_chain(
-    model: &mut Model,
-    chain_id: ChainId,
-    chain_cache_pos: &mut Option<usize>,
-) -> usize {
-    if let Some(pos) = *chain_cache_pos
-        && pos < model.chains.len()
-        && model.chains[pos].id == chain_id
-    {
-        return pos;
-    }
-    if let Some(pos) = model.chains.iter().rposition(|c| c.id == chain_id) {
-        *chain_cache_pos = Some(pos);
-        return pos;
-    }
-    let pos = model.chains.len();
-    model.chains.push(Chain {
-        id: chain_id,
-        residues: Vec::new(),
-    });
-    *chain_cache_pos = Some(pos);
-    pos
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Atom,
+    Hetatm,
+    Other,
 }
 
-#[inline]
-fn is_first_model(token: &str) -> bool {
-    let trimmed = token.trim();
-    if let Ok(int) = trimmed.parse::<i64>() {
-        return int == 1;
+fn classify_group(value: &str) -> Group {
+    match value {
+        "ATOM" => Group::Atom,
+        "HETATM" => Group::Hetatm,
+        _ => Group::Other,
     }
-    if let Ok(flt) = trimmed.parse::<f64>() {
-        return (flt - 1.0).abs() < 1e-9;
+}
+
+#[derive(Clone, Copy)]
+struct CompInfo {
+    comp: CompId,
+    parent: Option<ResidueName>,
+    exact: ResidueName,
+}
+
+impl Default for CompInfo {
+    fn default() -> Self {
+        Self {
+            comp: CompId::default(),
+            parent: None,
+            exact: ResidueName::UNK,
+        }
     }
-    false
+}
+
+impl CompInfo {
+    fn new(value: &str) -> Self {
+        let bytes = value.as_bytes();
+        Self {
+            comp: CompId::truncating(bytes),
+            parent: standard_parent_bytes(bytes),
+            exact: ResidueName::from_label_comp_id_bytes(bytes),
+        }
+    }
+}
+
+fn chain_from_str(value: &str) -> ChainId {
+    ChainId::from_bytes(value.as_bytes()).unwrap_or(ChainId::EMPTY)
+}
+
+fn first_char(value: &str) -> Option<u8> {
+    match value.as_bytes().first().copied() {
+        Some(b'.') | Some(b'?') | None => None,
+        Some(c) => Some(c),
+    }
 }
 
 #[derive(Default)]
@@ -230,24 +343,20 @@ struct AtomSiteColumns {
     cartn_z: Option<DecodedColumn>,
     label_alt_id: Option<DecodedColumn>,
     model_num: Option<DecodedColumn>,
+    auth_asym_id: Option<DecodedColumn>,
+    auth_seq_id: Option<DecodedColumn>,
+    ins_code: Option<DecodedColumn>,
+    occupancy: Option<DecodedColumn>,
+    b_iso: Option<DecodedColumn>,
 }
 
 impl AtomSiteColumns {
     fn validate_required(&self) -> Result<(), MmCifError> {
-        if self.group_pdb.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.group_PDB"));
-        }
         if self.label_atom_id.is_none() {
             return Err(MmCifError::MissingField("_atom_site.label_atom_id"));
         }
         if self.label_comp_id.is_none() {
             return Err(MmCifError::MissingField("_atom_site.label_comp_id"));
-        }
-        if self.label_asym_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
-        }
-        if self.label_seq_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
         }
         if self.cartn_x.is_none() {
             return Err(MmCifError::MissingField("_atom_site.Cartn_x"));
@@ -258,201 +367,203 @@ impl AtomSiteColumns {
         if self.cartn_z.is_none() {
             return Err(MmCifError::MissingField("_atom_site.Cartn_z"));
         }
+        if self.label_asym_id.is_none() && self.auth_asym_id.is_none() {
+            return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
+        }
+        if self.label_seq_id.is_none() && self.auth_seq_id.is_none() {
+            return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
+        }
         Ok(())
     }
-
-    fn as_view(&self) -> Result<AtomSiteView<'_>, MmCifError> {
-        Ok(AtomSiteView {
-            group_pdb: self
-                .group_pdb
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.group_PDB"))?,
-            label_atom_id: self
-                .label_atom_id
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.label_atom_id"))?,
-            label_comp_id: self
-                .label_comp_id
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.label_comp_id"))?,
-            label_asym_id: self
-                .label_asym_id
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.label_asym_id"))?,
-            label_seq_id: self
-                .label_seq_id
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.label_seq_id"))?,
-            cartn_x: self
-                .cartn_x
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.Cartn_x"))?,
-            cartn_y: self
-                .cartn_y
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.Cartn_y"))?,
-            cartn_z: self
-                .cartn_z
-                .as_ref()
-                .ok_or(MmCifError::MissingField("_atom_site.Cartn_z"))?,
-            label_alt_id: self.label_alt_id.as_ref(),
-            model_num: self.model_num.as_ref(),
-        })
-    }
 }
 
-struct AtomSiteView<'a> {
-    group_pdb: &'a DecodedColumn,
-    label_atom_id: &'a DecodedColumn,
-    label_comp_id: &'a DecodedColumn,
-    label_asym_id: &'a DecodedColumn,
-    label_seq_id: &'a DecodedColumn,
-    cartn_x: &'a DecodedColumn,
-    cartn_y: &'a DecodedColumn,
-    cartn_z: &'a DecodedColumn,
-    label_alt_id: Option<&'a DecodedColumn>,
-    model_num: Option<&'a DecodedColumn>,
-}
-
-/// A fully-decoded column: its values, plus a bitmap of "missing" flags
+/// A decoded column: its values plus the "missing" bitmap
 /// (0 = present, 1 = `.`, 2 = `?`).
 struct DecodedColumn {
     data: DecodedData,
     mask: Option<Vec<u8>>,
 }
 
-impl DecodedColumn {
-    /// Returns the string view of value at `row`, possibly using `scratch` as
-    /// formatting storage. Returns `"."` or `"?"` for masked rows.
-    fn str_at<'a>(
-        &'a self,
-        row: usize,
-        scratch: &'a mut String,
-    ) -> Result<&'a str, MmCifError> {
-        if let Some(mask) = &self.mask {
-            match mask.get(row).copied().unwrap_or(0) {
-                1 => return Ok("."),
-                2 => return Ok("?"),
-                _ => {}
-            }
-        }
-        match &self.data {
-            DecodedData::Strings(v) => v
-                .get(row)
-                .map(|s| s.as_str())
-                .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into())),
-            DecodedData::Ints(v) => {
-                let value = v
-                    .get(row)
-                    .copied()
-                    .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into()))?;
-                scratch.clear();
-                use std::fmt::Write as _;
-                write!(scratch, "{value}").ok();
-                Ok(scratch.as_str())
-            }
-            DecodedData::Floats(v) => {
-                let value = v
-                    .get(row)
-                    .copied()
-                    .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into()))?;
-                scratch.clear();
-                use std::fmt::Write as _;
-                write!(scratch, "{value}").ok();
-                Ok(scratch.as_str())
-            }
-            DecodedData::Bytes(_) => Err(MmCifError::Parse(
-                "BinaryCIF: cannot interpret byte column as text".into(),
-            )),
-        }
-    }
+/// A per-row view built once per column: the expensive conversion runs over the
+/// string dictionary, and each row is then a single indexed load.
+struct MappedColumn<'a, T> {
+    table: Vec<T>,
+    indices: Option<&'a [i32]>,
+    mask: Option<&'a [u8]>,
+    null: T,
+}
 
-    fn int_at(&self, row: usize) -> Result<Option<i32>, MmCifError> {
-        if let Some(mask) = &self.mask
+impl<T: Copy> MappedColumn<'_, T> {
+    #[inline]
+    fn get(&self, row: usize) -> T {
+        if let Some(mask) = self.mask
             && matches!(mask.get(row).copied().unwrap_or(0), 1 | 2)
         {
-            return Ok(None);
+            return self.null;
         }
-        match &self.data {
-            DecodedData::Ints(v) => v
-                .get(row)
-                .copied()
-                .map(Some)
-                .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into())),
-            DecodedData::Floats(v) => v
-                .get(row)
-                .map(|f| Some(*f as i32))
-                .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into())),
-            DecodedData::Strings(v) => {
-                let s = v
-                    .get(row)
-                    .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into()))?;
-                if s == "." || s == "?" {
-                    return Ok(None);
-                }
-                let parsed: i32 = s.parse()?;
-                Ok(Some(parsed))
-            }
-            DecodedData::Bytes(_) => Err(MmCifError::Parse(
-                "BinaryCIF: cannot interpret byte column as integer".into(),
-            )),
-        }
+        let index = match self.indices {
+            Some(indices) => match indices.get(row).copied() {
+                Some(i) if i >= 0 => i as usize,
+                _ => return self.null,
+            },
+            None => row,
+        };
+        self.table.get(index).copied().unwrap_or(self.null)
     }
+}
 
-    fn float_at(&self, row: usize) -> Result<f32, MmCifError> {
-        if let Some(mask) = &self.mask
-            && matches!(mask.get(row).copied().unwrap_or(0), 1 | 2)
-        {
-            return Err(MmCifError::Parse("BinaryCIF: missing float".into()));
+fn map_column<'a, T: Copy>(
+    column: &'a DecodedColumn,
+    null: T,
+    convert: impl Fn(&str) -> T,
+) -> Result<MappedColumn<'a, T>, MmCifError> {
+    let (table, indices) = match &column.data {
+        DecodedData::Strings(strings) => (
+            strings.dict.iter().map(|s| convert(s)).collect::<Vec<_>>(),
+            Some(strings.indices.as_slice()),
+        ),
+        DecodedData::Ints(values) => {
+            let mut buf = itoa_buf();
+            (
+                values
+                    .iter()
+                    .map(|v| convert(format_i32(*v, &mut buf)))
+                    .collect::<Vec<_>>(),
+                None,
+            )
         }
-        match &self.data {
-            DecodedData::Floats(v) => v
-                .get(row)
-                .copied()
-                .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into())),
-            DecodedData::Ints(v) => v
-                .get(row)
-                .map(|i| *i as f32)
-                .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into())),
-            DecodedData::Strings(v) => {
-                let s = v
-                    .get(row)
-                    .ok_or(MmCifError::Parse("BinaryCIF: row out of range".into()))?;
-                if s == "." || s == "?" {
-                    return Err(MmCifError::Parse("BinaryCIF: missing float".into()));
-                }
-                let parsed: f32 = s.parse()?;
-                Ok(parsed)
+        DecodedData::Floats(values) => (
+            values
+                .iter()
+                .map(|v| convert(&v.to_string()))
+                .collect::<Vec<_>>(),
+            None,
+        ),
+        DecodedData::Bytes(_) => {
+            return Err(MmCifError::parse(
+                "BinaryCIF: cannot interpret byte column as text",
+            ));
+        }
+    };
+    Ok(MappedColumn {
+        table,
+        indices,
+        mask: column.mask.as_deref(),
+        null,
+    })
+}
+
+fn itoa_buf() -> [u8; 16] {
+    [0u8; 16]
+}
+
+fn format_i32(value: i32, buf: &mut [u8; 16]) -> &str {
+    use std::io::Write as _;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "{value}");
+    let len = cursor.position() as usize;
+    // SAFETY: the decimal formatting of an i32 is ASCII.
+    unsafe { std::str::from_utf8_unchecked(&buf[..len]) }
+}
+
+fn to_f32(column: &DecodedColumn, row_count: usize) -> Result<Vec<f32>, MmCifError> {
+    let mut out = match &column.data {
+        DecodedData::Floats(values) => values.clone(),
+        DecodedData::Ints(values) => values.iter().map(|v| *v as f32).collect(),
+        DecodedData::Strings(strings) => {
+            let table: Vec<f32> = strings
+                .dict
+                .iter()
+                .map(|s| parse_f32_bytes(s.as_bytes()).unwrap_or(0.0))
+                .collect();
+            strings
+                .indices
+                .iter()
+                .map(|&i| {
+                    if i < 0 {
+                        0.0
+                    } else {
+                        table.get(i as usize).copied().unwrap_or(0.0)
+                    }
+                })
+                .collect()
+        }
+        DecodedData::Bytes(_) => {
+            return Err(MmCifError::parse(
+                "BinaryCIF: cannot interpret byte column as float",
+            ));
+        }
+    };
+    out.resize(row_count, 0.0);
+    if let Some(mask) = &column.mask {
+        for (row, value) in out.iter_mut().enumerate() {
+            if matches!(mask.get(row).copied().unwrap_or(0), 1 | 2) {
+                *value = 0.0;
             }
-            DecodedData::Bytes(_) => Err(MmCifError::Parse(
-                "BinaryCIF: cannot interpret byte column as float".into(),
-            )),
         }
     }
+    Ok(out)
+}
+
+fn to_opt_i32(column: &DecodedColumn, row_count: usize) -> Result<Vec<Option<i32>>, MmCifError> {
+    let mut out: Vec<Option<i32>> = match &column.data {
+        DecodedData::Ints(values) => values.iter().map(|v| Some(*v)).collect(),
+        DecodedData::Floats(values) => values.iter().map(|v| Some(*v as i32)).collect(),
+        DecodedData::Strings(strings) => {
+            let table: Vec<Option<i32>> = strings
+                .dict
+                .iter()
+                .map(|s| crate::numeric::parse_i32(s.as_bytes()))
+                .collect();
+            strings
+                .indices
+                .iter()
+                .map(|&i| {
+                    if i < 0 {
+                        None
+                    } else {
+                        table.get(i as usize).copied().flatten()
+                    }
+                })
+                .collect()
+        }
+        DecodedData::Bytes(_) => {
+            return Err(MmCifError::parse(
+                "BinaryCIF: cannot interpret byte column as integer",
+            ));
+        }
+    };
+    out.resize(row_count, None);
+    if let Some(mask) = &column.mask {
+        for (row, value) in out.iter_mut().enumerate() {
+            if matches!(mask.get(row).copied().unwrap_or(0), 1 | 2) {
+                *value = None;
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, MmCifError> {
     let data = get_key(column, "data")
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: column missing data".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: column missing data"))?;
     let decoded = decode_encoded_data(data)?;
     if decoded.len() != row_count {
-        return Err(MmCifError::Parse(format!(
+        return Err(MmCifError::parse(format!(
             "BinaryCIF: column length mismatch: expected {row_count}, got {}",
             decoded.len()
         )));
     }
 
-    let mask = if let Some(mask_raw) = get_key(column, "mask") {
+    // Encoders write `mask: nil` for a column with nothing missing.
+    let mask_raw = get_key(column, "mask").filter(|v| !matches!(v, MpValue::Nil));
+    let mask = if let Some(mask_raw) = mask_raw {
         let mask_data = decode_encoded_data(mask_raw)?;
         let mask_ints = mask_data.into_ints()?;
         if mask_ints.len() != row_count {
-            return Err(MmCifError::Parse("BinaryCIF: mask length mismatch".into()));
+            return Err(MmCifError::parse("BinaryCIF: mask length mismatch"));
         }
-        let mut bytes = Vec::with_capacity(mask_ints.len());
-        for v in &mask_ints {
-            bytes.push((*v).clamp(0, 255) as u8);
-        }
-        Some(bytes)
+        Some(mask_ints.iter().map(|v| (*v).clamp(0, 255) as u8).collect())
     } else {
         None
     };
@@ -465,10 +576,10 @@ fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, Mm
 
 fn decode_encoded_data(encoded: &MpValue) -> Result<DecodedData, MmCifError> {
     let encodings = get_key(encoded, "encoding")
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: EncodedData.encoding missing".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: EncodedData.encoding missing"))?;
     let encodings = as_array(encodings, "EncodedData.encoding")?;
     let data = get_key(encoded, "data")
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: EncodedData.data missing".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: EncodedData.data missing"))?;
 
     let mut decoded = decode_raw_data(data)?;
     for encoding in encodings.iter().rev() {
@@ -479,42 +590,44 @@ fn decode_encoded_data(encoded: &MpValue) -> Result<DecodedData, MmCifError> {
 
 fn decode_raw_data(data: &MpValue) -> Result<DecodedData, MmCifError> {
     match data {
-        MpValue::Bin(v) => Ok(DecodedData::Bytes(v.clone())),
+        MpValue::Bin(v) => Ok(DecodedData::Bytes(v.to_vec())),
+        MpValue::Str(v) => Ok(DecodedData::Bytes(v.as_bytes().to_vec())),
         MpValue::Array(items) => {
             if items.iter().all(|v| matches!(v, MpValue::Str(_))) {
-                let strs = items
+                let dict: Vec<Box<str>> = items
                     .iter()
-                    .map(|v| v.as_str().unwrap_or_default().to_string())
-                    .collect::<Vec<_>>();
-                Ok(DecodedData::Strings(strs))
+                    .map(|v| Box::from(v.as_str().unwrap_or_default()))
+                    .collect();
+                let indices = (0..dict.len() as i32).collect();
+                Ok(DecodedData::Strings(StringColumn { dict, indices }))
             } else if items.iter().all(|v| v.as_i64().is_some()) {
-                let ints = items
-                    .iter()
-                    .map(|v| v.as_i64().unwrap_or(0) as i32)
-                    .collect::<Vec<_>>();
-                Ok(DecodedData::Ints(ints))
+                Ok(DecodedData::Ints(
+                    items
+                        .iter()
+                        .map(|v| v.as_i64().unwrap_or(0) as i32)
+                        .collect(),
+                ))
             } else if items.iter().all(|v| v.as_f64().is_some()) {
-                let floats = items
-                    .iter()
-                    .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                    .collect::<Vec<_>>();
-                Ok(DecodedData::Floats(floats))
+                Ok(DecodedData::Floats(
+                    items
+                        .iter()
+                        .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                        .collect(),
+                ))
             } else {
-                Err(MmCifError::Parse(
-                    "BinaryCIF: unsupported raw array element type".into(),
+                Err(MmCifError::parse(
+                    "BinaryCIF: unsupported raw array element type",
                 ))
             }
         }
-        _ => Err(MmCifError::Parse(
-            "BinaryCIF: unsupported raw data payload".into(),
-        )),
+        _ => Err(MmCifError::parse("BinaryCIF: unsupported raw data payload")),
     }
 }
 
 fn apply_encoding(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
     let kind = get_key(encoding, "kind")
         .and_then(MpValue::as_str)
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: encoding.kind missing".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: encoding.kind missing"))?;
     match kind {
         "ByteArray" => decode_byte_array(data, encoding),
         "FixedPoint" => decode_fixed_point(data, encoding),
@@ -530,86 +643,76 @@ fn apply_encoding(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, 
 fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
     let ty = get_key(encoding, "type")
         .and_then(MpValue::as_i64)
-        .ok_or_else(|| MmCifError::Parse("ByteArray: missing type".into()))?;
+        .ok_or_else(|| MmCifError::parse("ByteArray: missing type"))?;
     let bytes = data.into_bytes()?;
+    let check = |width: usize| -> Result<(), MmCifError> {
+        if bytes.len() % width == 0 {
+            Ok(())
+        } else {
+            Err(MmCifError::parse(format!(
+                "ByteArray: length {} is not a multiple of {width}",
+                bytes.len()
+            )))
+        }
+    };
     match ty {
         1 => Ok(DecodedData::Ints(
             bytes.iter().map(|&b| (b as i8) as i32).collect(),
         )),
         2 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(MmCifError::Parse(
-                    "ByteArray i16: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                out.push(i16::from_le_bytes([chunk[0], chunk[1]]) as i32);
-            }
-            Ok(DecodedData::Ints(out))
+            check(2)?;
+            let (chunks, _) = bytes.as_chunks::<2>();
+            Ok(DecodedData::Ints(
+                chunks
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as i32)
+                    .collect(),
+            ))
         }
         3 => {
-            if !bytes.len().is_multiple_of(4) {
-                return Err(MmCifError::Parse(
-                    "ByteArray i32: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 4);
-            for chunk in bytes.chunks_exact(4) {
-                out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            Ok(DecodedData::Ints(out))
+            check(4)?;
+            let (chunks, _) = bytes.as_chunks::<4>();
+            Ok(DecodedData::Ints(
+                chunks.iter().map(|c| i32::from_le_bytes(*c)).collect(),
+            ))
         }
         4 => Ok(DecodedData::Ints(bytes.iter().map(|&b| b as i32).collect())),
         5 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(MmCifError::Parse(
-                    "ByteArray u16: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 2);
-            for chunk in bytes.chunks_exact(2) {
-                out.push(u16::from_le_bytes([chunk[0], chunk[1]]) as i32);
-            }
-            Ok(DecodedData::Ints(out))
+            check(2)?;
+            let (chunks, _) = bytes.as_chunks::<2>();
+            Ok(DecodedData::Ints(
+                chunks
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c) as i32)
+                    .collect(),
+            ))
         }
         6 => {
-            if !bytes.len().is_multiple_of(4) {
-                return Err(MmCifError::Parse(
-                    "ByteArray u32: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 4);
-            for chunk in bytes.chunks_exact(4) {
-                out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i32);
-            }
-            Ok(DecodedData::Ints(out))
+            check(4)?;
+            let (chunks, _) = bytes.as_chunks::<4>();
+            Ok(DecodedData::Ints(
+                chunks
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c) as i32)
+                    .collect(),
+            ))
         }
         32 => {
-            if !bytes.len().is_multiple_of(4) {
-                return Err(MmCifError::Parse(
-                    "ByteArray f32: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 4);
-            for chunk in bytes.chunks_exact(4) {
-                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
-            Ok(DecodedData::Floats(out))
+            check(4)?;
+            let (chunks, _) = bytes.as_chunks::<4>();
+            Ok(DecodedData::Floats(
+                chunks.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+            ))
         }
         33 => {
-            if !bytes.len().is_multiple_of(8) {
-                return Err(MmCifError::Parse(
-                    "ByteArray f64: invalid byte length".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 8);
-            for chunk in bytes.chunks_exact(8) {
-                out.push(f64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]) as f32);
-            }
-            Ok(DecodedData::Floats(out))
+            check(8)?;
+            let (chunks, _) = bytes.as_chunks::<8>();
+            Ok(DecodedData::Floats(
+                chunks
+                    .iter()
+                    .map(|c| f64::from_le_bytes(*c) as f32)
+                    .collect(),
+            ))
         }
         other => Err(MmCifError::UnsupportedEncoding(format!(
             "ByteArray.type={other}"
@@ -620,14 +723,15 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
 fn decode_fixed_point(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
     let factor = get_key(encoding, "factor")
         .and_then(MpValue::as_f64)
-        .ok_or_else(|| MmCifError::Parse("FixedPoint: missing factor".into()))?;
+        .ok_or_else(|| MmCifError::parse("FixedPoint: missing factor"))?;
     if !factor.is_finite() || factor == 0.0 {
-        return Err(MmCifError::Parse("FixedPoint: factor is invalid".into()));
+        return Err(MmCifError::parse("FixedPoint: factor is invalid"));
     }
     let ints = data.into_ints()?;
     let inv = 1.0 / factor;
-    let out = ints.into_iter().map(|v| (v as f64 * inv) as f32).collect();
-    Ok(DecodedData::Floats(out))
+    Ok(DecodedData::Floats(
+        ints.into_iter().map(|v| (v as f64 * inv) as f32).collect(),
+    ))
 }
 
 fn decode_interval_quantization(
@@ -636,38 +740,42 @@ fn decode_interval_quantization(
 ) -> Result<DecodedData, MmCifError> {
     let min = get_key(encoding, "min")
         .and_then(MpValue::as_f64)
-        .ok_or_else(|| MmCifError::Parse("IntervalQuantization: missing min".into()))?;
+        .ok_or_else(|| MmCifError::parse("IntervalQuantization: missing min"))?;
     let max = get_key(encoding, "max")
         .and_then(MpValue::as_f64)
-        .ok_or_else(|| MmCifError::Parse("IntervalQuantization: missing max".into()))?;
+        .ok_or_else(|| MmCifError::parse("IntervalQuantization: missing max"))?;
     let steps = get_key(encoding, "numSteps")
         .and_then(MpValue::as_f64)
-        .ok_or_else(|| MmCifError::Parse("IntervalQuantization: missing numSteps".into()))?;
-    if !min.is_finite() || !max.is_finite() || !steps.is_finite() || steps <= 0.0 {
-        return Err(MmCifError::Parse(
-            "IntervalQuantization: invalid min/max/numSteps".into(),
+        .ok_or_else(|| MmCifError::parse("IntervalQuantization: missing numSteps"))?;
+    if !min.is_finite() || !max.is_finite() || !steps.is_finite() || steps <= 1.0 {
+        return Err(MmCifError::parse(
+            "IntervalQuantization: invalid min/max/numSteps",
         ));
     }
     let ints = data.into_ints()?;
-    let span = max - min;
-    let out = ints
-        .into_iter()
-        .map(|v| (min + (v as f64 * span) / steps) as f32)
-        .collect();
-    Ok(DecodedData::Floats(out))
+    // The interval is split into `numSteps` sample points, so consecutive
+    // samples are `(max - min) / (numSteps - 1)` apart. This matches the
+    // reference decoder; dividing by `numSteps` skews every value.
+    let delta = (max - min) / (steps - 1.0);
+    Ok(DecodedData::Floats(
+        ints.into_iter()
+            .map(|v| (min + delta * v as f64) as f32)
+            .collect(),
+    ))
 }
 
 fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
     let ints = data.into_ints()?;
-    if !ints.len().is_multiple_of(2) {
-        return Err(MmCifError::Parse("RunLength: odd integer count".into()));
+    if ints.len() % 2 != 0 {
+        return Err(MmCifError::parse("RunLength: odd integer count"));
     }
 
     let mut total: u64 = 0;
-    for pair in ints.chunks_exact(2) {
+    let (pairs, _) = ints.as_chunks::<2>();
+    for pair in pairs {
         let count = pair[1];
         if count < 0 {
-            return Err(MmCifError::Parse("RunLength: negative count".into()));
+            return Err(MmCifError::parse("RunLength: negative count"));
         }
         total = total.saturating_add(count as u64);
         if total as usize > MAX_DECODED_ELEMENTS {
@@ -678,14 +786,11 @@ fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
     }
 
     let mut out: Vec<i32> = Vec::with_capacity(total as usize);
-    for pair in ints.chunks_exact(2) {
-        let value = pair[0];
+    for pair in pairs {
         let count = pair[1] as usize;
-        if count == 0 {
-            continue;
+        if count != 0 {
+            out.resize(out.len() + count, pair[0]);
         }
-        let new_len = out.len() + count;
-        out.resize(new_len, value);
     }
     Ok(DecodedData::Ints(out))
 }
@@ -693,7 +798,7 @@ fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
 fn decode_delta(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
     let origin = get_key(encoding, "origin")
         .and_then(MpValue::as_i64)
-        .ok_or_else(|| MmCifError::Parse("Delta: missing origin".into()))? as i32;
+        .ok_or_else(|| MmCifError::parse("Delta: missing origin"))? as i32;
     let mut ints = data.into_ints()?;
     let mut acc = origin;
     for item in &mut ints {
@@ -710,7 +815,7 @@ fn decode_integer_packing(
     let ints = data.into_ints()?;
     let byte_count = get_key(encoding, "byteCount")
         .and_then(MpValue::as_i64)
-        .ok_or_else(|| MmCifError::Parse("IntegerPacking: missing byteCount".into()))?;
+        .ok_or_else(|| MmCifError::parse("IntegerPacking: missing byteCount"))?;
     let is_unsigned = get_key(encoding, "isUnsigned")
         .and_then(MpValue::as_bool)
         .unwrap_or(false);
@@ -720,13 +825,16 @@ fn decode_integer_packing(
             "IntegerPacking.byteCount={byte_count}"
         )));
     }
-    let byte_count = byte_count as i32;
 
-    let bits = byte_count * 8;
+    let bits = byte_count as u32 * 8;
     let unsigned_limit = ((1i64 << bits) - 1) as i32;
     let signed_upper = ((1i64 << (bits - 1)) - 1) as i32;
     let signed_lower = (-(1i64 << (bits - 1))) as i32;
-    let mut out: Vec<i32> = Vec::with_capacity(ints.len());
+    let hint = get_key(encoding, "srcSize")
+        .and_then(MpValue::as_usize)
+        .unwrap_or(ints.len())
+        .min(ints.len());
+    let mut out: Vec<i32> = Vec::with_capacity(hint);
     let mut acc: i32 = 0;
 
     for v in ints {
@@ -735,15 +843,12 @@ fn decode_integer_packing(
                 acc = acc.wrapping_add(v);
                 continue;
             }
-            out.push(acc.wrapping_add(v));
-            acc = 0;
         } else if v == signed_upper || v == signed_lower {
             acc = acc.wrapping_add(v);
             continue;
-        } else {
-            out.push(acc.wrapping_add(v));
-            acc = 0;
         }
+        out.push(acc.wrapping_add(v));
+        acc = 0;
         if out.len() > MAX_DECODED_ELEMENTS {
             return Err(MmCifError::ResourceLimit(
                 "IntegerPacking: decoded output exceeds limit",
@@ -755,23 +860,28 @@ fn decode_integer_packing(
 }
 
 fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
-    let indices = data.into_ints()?;
+    // The column payload holds the per-row dictionary indices and is decoded by
+    // `dataEncoding`. `stringData` is the concatenated dictionary, carried as a
+    // plain msgpack string, and `offsets` cuts it into entries.
+    let data_enc = get_key(encoding, "dataEncoding")
+        .ok_or_else(|| MmCifError::parse("StringArray: missing dataEncoding"))?;
+    let data_enc = as_array(data_enc, "StringArray.dataEncoding")?;
+    let mut decoded_indices = data;
+    for enc in data_enc.iter().rev() {
+        decoded_indices = apply_encoding(decoded_indices, enc)?;
+    }
+    let indices = decoded_indices.into_ints()?;
     if indices.len() > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit(
             "StringArray: indices exceed limit",
         ));
     }
 
-    let string_data = get_key(encoding, "stringData")
-        .ok_or_else(|| MmCifError::Parse("StringArray: missing stringData".into()))?;
-    let data_enc = get_key(encoding, "dataEncoding")
-        .ok_or_else(|| MmCifError::Parse("StringArray: missing dataEncoding".into()))?;
-    let data_enc = as_array(data_enc, "StringArray.dataEncoding")?;
-    let mut decoded_string_data = decode_raw_data(string_data)?;
-    for enc in data_enc.iter().rev() {
-        decoded_string_data = apply_encoding(decoded_string_data, enc)?;
-    }
-    let string_bytes = decoded_string_data.into_bytes()?;
+    let string_bytes: &[u8] = match get_key(encoding, "stringData") {
+        Some(MpValue::Str(text)) => text.as_bytes(),
+        Some(MpValue::Bin(bytes)) => bytes,
+        _ => return Err(MmCifError::parse("StringArray: missing stringData")),
+    };
     if string_bytes.len() > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit(
             "StringArray: string data exceeds limit",
@@ -779,19 +889,20 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
     }
 
     let offsets = get_key(encoding, "offsets")
-        .ok_or_else(|| MmCifError::Parse("StringArray: missing offsets".into()))?;
+        .ok_or_else(|| MmCifError::parse("StringArray: missing offsets"))?;
     let offset_enc = get_key(encoding, "offsetEncoding")
-        .ok_or_else(|| MmCifError::Parse("StringArray: missing offsetEncoding".into()))?;
+        .ok_or_else(|| MmCifError::parse("StringArray: missing offsetEncoding"))?;
     let offset_enc = as_array(offset_enc, "StringArray.offsetEncoding")?;
     let mut decoded_offsets = decode_raw_data(offsets)?;
     for enc in offset_enc.iter().rev() {
         decoded_offsets = apply_encoding(decoded_offsets, enc)?;
     }
     let offsets = decoded_offsets.into_ints()?;
-    if offsets.len() < 2 {
-        return Err(MmCifError::Parse(
-            "StringArray: offsets are too short".into(),
-        ));
+    // A single offset means an empty dictionary, which is how encoders write a
+    // column whose every row is `.` or `?` (a structure with no alternate
+    // locations, for instance). Only a completely absent offsets array is bad.
+    if offsets.is_empty() {
+        return Err(MmCifError::parse("StringArray: offsets are missing"));
     }
     if offsets.len() > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit(
@@ -799,45 +910,47 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
         ));
     }
 
-    let mut dict: Vec<String> = Vec::with_capacity(offsets.len() - 1);
+    // The dictionary is kept as-is and rows reference it by index, so a column
+    // of a million `ALA`s costs a million `i32`s rather than a million `String`s.
+    let mut dict: Vec<Box<str>> = Vec::with_capacity(offsets.len() - 1);
     for pair in offsets.windows(2) {
-        let start = pair[0];
-        let end = pair[1];
+        let (start, end) = (pair[0], pair[1]);
         if start < 0 || end < start {
-            return Err(MmCifError::Parse("StringArray: invalid offsets".into()));
+            return Err(MmCifError::parse("StringArray: invalid offsets"));
         }
-        let start = start as usize;
-        let end = end as usize;
+        let (start, end) = (start as usize, end as usize);
         if end > string_bytes.len() {
-            return Err(MmCifError::Parse(
-                "StringArray: offset out of bounds for string data".into(),
+            return Err(MmCifError::parse(
+                "StringArray: offset out of bounds for string data",
             ));
         }
         let text = std::str::from_utf8(&string_bytes[start..end])
-            .map_err(|_| MmCifError::Parse("StringArray: invalid UTF-8".into()))?;
-        dict.push(text.to_string());
+            .map_err(|_| MmCifError::parse("StringArray: invalid UTF-8"))?;
+        dict.push(Box::from(text));
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(indices.len());
-    for idx in indices {
-        if idx < 0 {
-            out.push(String::new());
-            continue;
+    for &index in &indices {
+        if index >= dict.len() as i32 {
+            return Err(MmCifError::parse(
+                "StringArray: dictionary index out of range",
+            ));
         }
-        let idx = idx as usize;
-        let value = dict.get(idx).ok_or_else(|| {
-            MmCifError::Parse("StringArray: dictionary index out of range".into())
-        })?;
-        out.push(value.clone());
     }
-    Ok(DecodedData::Strings(out))
+
+    Ok(DecodedData::Strings(StringColumn { dict, indices }))
+}
+
+/// A dictionary-encoded string column. Negative indices mean "empty".
+struct StringColumn {
+    dict: Vec<Box<str>>,
+    indices: Vec<i32>,
 }
 
 enum DecodedData {
     Bytes(Vec<u8>),
     Ints(Vec<i32>),
     Floats(Vec<f32>),
-    Strings(Vec<String>),
+    Strings(StringColumn),
 }
 
 impl DecodedData {
@@ -846,7 +959,7 @@ impl DecodedData {
             Self::Bytes(v) => v.len(),
             Self::Ints(v) => v.len(),
             Self::Floats(v) => v.len(),
-            Self::Strings(v) => v.len(),
+            Self::Strings(v) => v.indices.len(),
         }
     }
 
@@ -854,8 +967,8 @@ impl DecodedData {
         match self {
             Self::Bytes(v) => Ok(v),
             Self::Ints(v) => Ok(v.into_iter().map(|x| x as u8).collect()),
-            _ => Err(MmCifError::Parse(
-                "BinaryCIF: expected bytes but got another data kind".into(),
+            _ => Err(MmCifError::parse(
+                "BinaryCIF: expected bytes but got another data kind",
             )),
         }
     }
@@ -863,31 +976,33 @@ impl DecodedData {
     fn into_ints(self) -> Result<Vec<i32>, MmCifError> {
         match self {
             Self::Ints(v) => Ok(v),
-            _ => Err(MmCifError::Parse(
-                "BinaryCIF: expected integers but got another data kind".into(),
+            _ => Err(MmCifError::parse(
+                "BinaryCIF: expected integers but got another data kind",
             )),
         }
     }
 }
 
+/// Borrowed msgpack value: strings and binary payloads point into the input
+/// buffer instead of being copied out of it.
 #[derive(Debug, Clone)]
-enum MpValue {
+enum MpValue<'a> {
     Nil,
     Bool(bool),
     Int(i64),
     UInt(u64),
     F32(f32),
     F64(f64),
-    Str(String),
-    Bin(Vec<u8>),
-    Array(Vec<MpValue>),
-    Map(Vec<(MpValue, MpValue)>),
+    Str(&'a str),
+    Bin(&'a [u8]),
+    Array(Vec<MpValue<'a>>),
+    Map(Vec<(MpValue<'a>, MpValue<'a>)>),
 }
 
-impl MpValue {
-    fn as_str(&self) -> Option<&str> {
+impl<'a> MpValue<'a> {
+    fn as_str(&self) -> Option<&'a str> {
         if let Self::Str(v) = self {
-            Some(v.as_str())
+            Some(v)
         } else {
             None
         }
@@ -924,29 +1039,33 @@ impl MpValue {
     }
 }
 
-fn as_array<'a>(value: &'a MpValue, ctx: &str) -> Result<&'a [MpValue], MmCifError> {
+fn as_array<'v, 'a>(value: &'v MpValue<'a>, ctx: &str) -> Result<&'v [MpValue<'a>], MmCifError> {
     if let MpValue::Array(v) = value {
         Ok(v)
     } else {
-        Err(MmCifError::Parse(format!("{ctx} is not an array")))
+        Err(MmCifError::parse(format!("{ctx} is not an array")))
     }
 }
 
-fn get_key<'a>(value: &'a MpValue, key: &str) -> Option<&'a MpValue> {
+fn get_key<'v, 'a>(value: &'v MpValue<'a>, key: &str) -> Option<&'v MpValue<'a>> {
     let MpValue::Map(entries) = value else {
         return None;
     };
-    entries
-        .iter()
-        .find_map(|(k, v)| match k {
-            MpValue::Str(name) if name == key => Some(v),
-            _ => None,
-        })
+    entries.iter().find_map(|(k, v)| match k {
+        MpValue::Str(name) if *name == key => Some(v),
+        _ => None,
+    })
 }
 
-fn parse_msgpack(bytes: &[u8], pos: &mut usize, depth: u32) -> Result<MpValue, MmCifError> {
+fn parse_msgpack<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    depth: u32,
+) -> Result<MpValue<'a>, MmCifError> {
     if depth > MAX_MSGPACK_DEPTH {
-        return Err(MmCifError::ResourceLimit("BinaryCIF: msgpack nesting too deep"));
+        return Err(MmCifError::ResourceLimit(
+            "BinaryCIF: msgpack nesting too deep",
+        ));
     }
     let marker = read_u8(bytes, pos)?;
     match marker {
@@ -961,22 +1080,22 @@ fn parse_msgpack(bytes: &[u8], pos: &mut usize, depth: u32) -> Result<MpValue, M
         }
         0xa0..=0xbf => {
             let len = (marker & 0x1f) as usize;
-            Ok(MpValue::Str(read_string(bytes, pos, len)?))
+            Ok(MpValue::Str(read_str(bytes, pos, len)?))
         }
         0xc0 => Ok(MpValue::Nil),
         0xc2 => Ok(MpValue::Bool(false)),
         0xc3 => Ok(MpValue::Bool(true)),
         0xc4 => {
             let len = read_u8(bytes, pos)? as usize;
-            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?.to_vec()))
+            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?))
         }
         0xc5 => {
             let len = read_u16(bytes, pos)? as usize;
-            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?.to_vec()))
+            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?))
         }
         0xc6 => {
             let len = read_u32(bytes, pos)? as usize;
-            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?.to_vec()))
+            Ok(MpValue::Bin(read_bytes(bytes, pos, len)?))
         }
         0xca => Ok(MpValue::F32(f32::from_bits(read_u32(bytes, pos)?))),
         0xcb => Ok(MpValue::F64(f64::from_bits(read_u64(bytes, pos)?))),
@@ -990,15 +1109,15 @@ fn parse_msgpack(bytes: &[u8], pos: &mut usize, depth: u32) -> Result<MpValue, M
         0xd3 => Ok(MpValue::Int(read_i64(bytes, pos)?)),
         0xd9 => {
             let len = read_u8(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_string(bytes, pos, len)?))
+            Ok(MpValue::Str(read_str(bytes, pos, len)?))
         }
         0xda => {
             let len = read_u16(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_string(bytes, pos, len)?))
+            Ok(MpValue::Str(read_str(bytes, pos, len)?))
         }
         0xdb => {
             let len = read_u32(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_string(bytes, pos, len)?))
+            Ok(MpValue::Str(read_str(bytes, pos, len)?))
         }
         0xdc => {
             let len = read_u16(bytes, pos)? as usize;
@@ -1017,35 +1136,33 @@ fn parse_msgpack(bytes: &[u8], pos: &mut usize, depth: u32) -> Result<MpValue, M
             parse_map(bytes, pos, len, depth + 1)
         }
         0xe0..=0xff => Ok(MpValue::Int((marker as i8) as i64)),
-        _ => Err(MmCifError::Parse(format!(
+        _ => Err(MmCifError::parse(format!(
             "BinaryCIF: unsupported msgpack marker 0x{marker:02x}"
         ))),
     }
 }
 
-fn parse_array(
-    bytes: &[u8],
+fn parse_array<'a>(
+    bytes: &'a [u8],
     pos: &mut usize,
     len: usize,
     depth: u32,
-) -> Result<MpValue, MmCifError> {
+) -> Result<MpValue<'a>, MmCifError> {
     // Bounded preallocation: never trust the header beyond MAX_TRUSTED_LEN.
-    let cap = len.min(MAX_TRUSTED_LEN);
-    let mut out = Vec::with_capacity(cap);
+    let mut out = Vec::with_capacity(len.min(MAX_TRUSTED_LEN));
     for _ in 0..len {
         out.push(parse_msgpack(bytes, pos, depth)?);
     }
     Ok(MpValue::Array(out))
 }
 
-fn parse_map(
-    bytes: &[u8],
+fn parse_map<'a>(
+    bytes: &'a [u8],
     pos: &mut usize,
     len: usize,
     depth: u32,
-) -> Result<MpValue, MmCifError> {
-    let cap = len.min(MAX_TRUSTED_LEN);
-    let mut out = Vec::with_capacity(cap);
+) -> Result<MpValue<'a>, MmCifError> {
+    let mut out = Vec::with_capacity(len.min(MAX_TRUSTED_LEN));
     for _ in 0..len {
         let k = parse_msgpack(bytes, pos, depth)?;
         let v = parse_msgpack(bytes, pos, depth)?;
@@ -1057,10 +1174,10 @@ fn parse_map(
 fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], MmCifError> {
     let end = pos
         .checked_add(len)
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: position overflow".into()))?;
+        .ok_or_else(|| MmCifError::parse("BinaryCIF: position overflow"))?;
     if end > bytes.len() {
-        return Err(MmCifError::Parse(
-            "BinaryCIF: unexpected end of msgpack stream".into(),
+        return Err(MmCifError::parse(
+            "BinaryCIF: unexpected end of msgpack stream",
         ));
     }
     let slice = &bytes[*pos..end];
@@ -1068,17 +1185,13 @@ fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u
     Ok(slice)
 }
 
-fn read_string(bytes: &[u8], pos: &mut usize, len: usize) -> Result<String, MmCifError> {
+fn read_str<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a str, MmCifError> {
     let raw = read_bytes(bytes, pos, len)?;
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| MmCifError::Parse("BinaryCIF: invalid UTF-8 string".into()))?;
-    Ok(text.to_string())
+    std::str::from_utf8(raw).map_err(|_| MmCifError::parse("BinaryCIF: invalid UTF-8 string"))
 }
 
 fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, MmCifError> {
-    Ok(*read_bytes(bytes, pos, 1)?
-        .first()
-        .ok_or_else(|| MmCifError::Parse("BinaryCIF: missing byte".into()))?)
+    Ok(read_bytes(bytes, pos, 1)?[0])
 }
 
 fn read_u16(bytes: &[u8], pos: &mut usize) -> Result<u16, MmCifError> {

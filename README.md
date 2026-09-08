@@ -1,112 +1,119 @@
 # Kira mmCIF
 
-Low-level parser for protein-focused CIF data. The crate reads `_atom_site` from text mmCIF and BinaryCIF (`.bcif`) and exposes a stable, Gemmi-inspired API with a deterministic, protein-oriented data contract.
+Low-level reader for protein backbone coordinates. It reads `_atom_site` from
+text mmCIF, BinaryCIF (`.bcif`) and legacy PDB, and exposes a stable,
+gemmi-inspired API with a deterministic, protein-oriented data contract.
 
 Scope (by design):
-- Reads mmCIF (STAR/CIF) and BinaryCIF (`.bcif`) files.
-- Extracts ATOM records from `_atom_site` only.
-- Single model (MODEL 1).
-- AltLoc handling: accepts `.` or `A`, ignores others.
-- Ignores symmetry, assemblies, validation, secondary structure, and other metadata.
 
-## Public API
-
-### Top-level entry point
-
-```rust
-use kira_mmcif::{read_structure, MmCifError, Structure};
-
-let structure: Structure = read_structure("input.cif")?;   // mmCIF
-let structure: Structure = read_structure("input.bcif")?;  // BinaryCIF
-```
-
-Also available:
-
-```rust
-use kira_mmcif::{
-    read_bcif_structure, read_mmcif_structure, read_structure_with_format, StructureFormat,
-};
-
-let mmcif = read_mmcif_structure("input.cif")?;
-let bcif = read_bcif_structure("input.bcif")?;
-let forced = read_structure_with_format("input.dat", StructureFormat::Bcif)?;
-```
+- Reads mmCIF (STAR/CIF), BinaryCIF and PDB (`.pdb`, `.ent`), gzipped or not.
+- Extracts coordinates from `_atom_site` only.
+- Keeps backbone atoms; `CB` and `OXT` are available on request.
+- Ignores symmetry, assemblies, validation, secondary structure and other
+  metadata.
 
 ## Installation
 
-Add to `Cargo.toml`:
-
 ```toml
 [dependencies]
-kira-mmcif = "*"
+kira-mmcif = "0.3"
 ```
 
-### Data model (Gemmi-inspired, Rust-native)
+## Usage
 
 ```rust
-pub struct Structure {
-    pub models: Vec<Model>,
-}
+use kira_mmcif::{ProteinIR, Structure, read_structure};
 
-pub struct Model {
-    pub chains: Vec<Chain>,
+let structure: Structure = read_structure("input.cif")?;   // mmCIF
+let structure: Structure = read_structure("input.bcif")?;  // BinaryCIF
+let structure: Structure = read_structure("input.pdb.gz")?; // gzipped PDB
+let ir = ProteinIR::try_from(&structure)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`read_structure` picks the format from the file name and, when the extension is
+absent or wrong, from the file's own leading bytes. Gzip is detected the same
+way, so a `.gz` suffix is not required.
+
+### Reading from memory
+
+Nothing has to touch the filesystem, so responses from `files.rcsb.org`,
+`models.rcsb.org` or an object store can be read directly:
+
+```rust
+use kira_mmcif::{ReadOptions, read_bcif_from_bytes, read_mmcif_from, read_structure_from_bytes};
+
+let opts = ReadOptions::default();
+let parsed = read_structure_from_bytes(&bytes, &opts)?;   // sniffs format and gzip
+let parsed = read_bcif_from_bytes(&bytes, &opts)?;        // known BinaryCIF
+let parsed = read_mmcif_from(&bytes[..], &opts)?;         // any BufRead
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Options
+
+```rust
+use kira_mmcif::{AtomSet, ModelSelect, ReadOptions, read_structure_with_options};
+
+let opts = ReadOptions::default()
+    .model(ModelSelect::Number(3))   // default: the first model in the file
+    .atoms(AtomSet::BackboneCb)      // default: N, CA, C, O
+    .lenient(true);                  // default: skip bad rows, collect warnings
+
+let parsed = read_structure_with_options("input.cif", &opts)?;
+for warning in &parsed.warnings {
+    eprintln!("{warning}");          // "line 4213: row skipped: invalid Cartn_x: ?"
 }
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`ReadOptions::strict()` turns the first malformed row into an error instead.
+
+## Data model
+
+```rust
+pub struct Structure { pub models: Vec<Model> }
+pub struct Model     { pub num: i32, pub chains: Vec<Chain> }
 
 pub struct Chain {
-    pub id: ChainId,
+    pub id: ChainId,        // label_asym_id
+    pub auth_id: ChainId,   // auth_asym_id
     pub residues: Vec<Residue>,
 }
 
 pub struct Residue {
-    pub name: ResidueName,
-    pub seq_id: i32,
+    pub name: ResidueName,          // MSE is reported as MET
+    pub comp_id: CompId,            // ... and the original id is kept here
+    pub seq_id: Option<i32>,        // label_seq_id
+    pub auth_seq_id: Option<i32>,   // auth_seq_id
+    pub ins_code: Option<u8>,       // pdbx_PDB_ins_code
+    pub het: bool,
     pub atoms: SmallVec<[Atom; 4]>,
 }
 
 pub struct Atom {
     pub name: AtomName,
+    pub altloc: Option<u8>,
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    pub occupancy: f32,
+    pub b_factor: f32,   // where AlphaFold, ESMFold and Boltz write pLDDT
 }
 ```
 
-Enums and IDs:
+`ChainId` and `CompId` are fixed-size, `Copy`, `Hash`, `Ord` and never allocate.
+`ChainId` accepts any printable ASCII up to 15 bytes, which covers the
+biological-assembly ids `A-2`, `A-3` and multi-character `label_asym_id` values.
+The mmCIF nulls `.` and `?` map to `ChainId::EMPTY`. Case is preserved, so `A`
+and `a` are different chains.
 
-```rust
-pub enum AtomName { N, CA, C, O }
+`AtomName` is `N=0, CA=1, C=2, O=3, CB=4, OXT=5`. `ResidueName` covers the
+canonical twenty plus `SEC` and `PYL`, with `UNK = 255`.
 
-pub enum ResidueName {
-    ALA, ARG, ASN, ASP, CYS, GLN, GLU, GLY, HIS, ILE,
-    LEU, LYS, MET, PHE, PRO, SER, THR, TRP, TYR, VAL,
-    UNK,
-}
+## ProteinIR
 
-pub struct ChainId(pub u8); // 'A'..'Z' or 'a'..'z' => 0..25
-```
-
-Utility mapping (public methods):
-
-```rust
-impl AtomName {
-    pub fn from_label_atom_id(label: &str) -> Option<Self>;
-    pub fn as_u8(self) -> u8; // N=0, CA=1, C=2, O=3
-}
-
-impl ResidueName {
-    pub fn from_label_comp_id(label: &str) -> Self; // unknown => UNK
-    pub fn as_u8(self) -> u8; // AA index, UNK=255
-}
-
-impl ChainId {
-    pub fn from_label_asym_id(label: &str) -> Option<Self>;
-    pub fn as_u8(self) -> u8;
-}
-```
-
-### ProteinIR adapter
-
-This is the stable contract for downstream analysis pipelines.
+The flat, cache-friendly contract for downstream pipelines.
 
 ```rust
 pub struct ProteinIR {
@@ -120,92 +127,118 @@ pub struct AtomSoA {
     pub y: Vec<f32>,
     pub z: Vec<f32>,
     pub residue_idx: Vec<u32>,
-    pub atom_kind: Vec<u8>, // N=0, CA=1, C=2, O=3
-}
-
-pub struct ResidueIR {
-    pub chain_id: u8,
-    pub residue_name: u8,   // AA index
-    pub residue_number: i32,
-    pub atom_offset: u32,
-    pub atom_count: u8,
-    pub has_n: bool,
-    pub has_ca: bool,
-    pub has_c: bool,
-    pub has_o: bool,
-}
-
-pub struct ChainIR {
-    pub chain_id: u8,
-    pub residue_start: u32,
-    pub residue_end: u32, // inclusive
+    pub atom_kind: Vec<u8>,
+    pub b_factor: Vec<f32>,
+    pub occupancy: Vec<f32>,
 }
 ```
 
-Adapter usage:
+`ResidueIR` carries `chain_id`, `comp_id`, `residue_name`, `residue_number`,
+`auth_residue_number`, `ins_code`, `het`, `atom_offset`, `atom_count` and the
+`has_n` / `has_ca` / `has_c` / `has_o` flags. `ChainIR` carries `chain_id`,
+`auth_chain_id` and the half-open range `[residue_start, residue_end)`.
+`ProteinIR::try_from` requires exactly one model.
+
+## Reading rules
+
+Required `_atom_site` columns: `label_atom_id`, `label_comp_id`, `Cartn_x`,
+`Cartn_y`, `Cartn_z`, one of `label_asym_id` / `auth_asym_id`, and one of
+`label_seq_id` / `auth_seq_id`. `group_PDB` defaults to `ATOM` when absent, so
+the reduced loops written by prediction and docking tools are readable.
+
+Optional columns used when present: `label_alt_id`, `pdbx_PDB_model_num`,
+`auth_asym_id`, `auth_seq_id`, `pdbx_PDB_ins_code`, `occupancy`,
+`B_iso_or_equiv`.
+
+Filtering:
+
+- `ATOM` rows are kept. `HETATM` rows are kept when they belong to a polymer,
+  that is when `label_seq_id` is numeric and the component has a standard
+  parent. This keeps `MSE`, `SEP`, `TPO`, `PTR`, `HYP`, `KCX` and around
+  a hundred others in the chain, and still drops waters, ions and ligands.
+- Only one model is kept. By default it is the first one in the file, whatever
+  its number, so files numbered from `0` and single-model files numbered `7`
+  both read correctly.
+- Alternate locations: the first conformer of each atom within a residue wins.
+  A residue modelled only in conformer `B` survives instead of disappearing.
+- Only atoms in the selected `AtomSet` are kept.
+- Component and atom names are matched case-sensitively, as gemmi does.
+
+Ordering:
+
+- Chains keep the order in which `label_asym_id` first appears.
+- Residues are sorted by `label_seq_id` then insertion code; residues without a
+  sequence number keep file order and go last. The sort is stable and only runs
+  when the chain is not already in order.
+- Atoms keep file order within a residue.
+- Only the first data block that carries coordinates is read.
+
+## Errors and warnings
 
 ```rust
-use kira_mmcif::{ProteinIR, Structure};
-
-let protein_ir = ProteinIR::try_from(&structure)?;
-```
-
-### Errors
-
-```rust
-pub enum MmCifError {
+pub enum MmCifError {          // #[non_exhaustive]: match with a `_` arm
     Io(std::io::Error),
-    Parse(String),
+    Parse(ParseError),         // has an optional 1-based `line`
     MissingField(&'static str),
     InvalidChainId(String),
     InvalidModelCount(usize),
     UnsupportedFormat(String),
     UnsupportedEncoding(String),
+    ResourceLimit(&'static str),
 }
 ```
 
-## Parsing rules (strict by scope)
+In the default lenient mode a malformed row becomes a `Warning` and the rest of
+the file is read. `MmCifError::line()` and `Warning::line` give the 1-based
+input line.
 
-Required `_atom_site` fields:
-- `_atom_site.group_PDB`
-- `_atom_site.label_atom_id`
-- `_atom_site.label_comp_id`
-- `_atom_site.label_asym_id`
-- `_atom_site.label_seq_id`
-- `_atom_site.Cartn_x`
-- `_atom_site.Cartn_y`
-- `_atom_site.Cartn_z`
+BinaryCIF decoding is bounded: run-length, integer-packing and string-array
+expansions are capped, msgpack nesting is capped, and length headers are never
+trusted for preallocation. A hostile file gets a `ResourceLimit` error rather
+than an allocation the size of the header claims.
 
-Supported extras (optional):
-- `_atom_site.label_alt_id` (altLoc filter)
-- `_atom_site.pdbx_PDB_model_num` (MODEL filter)
+## Features
 
-Filtering behavior:
-- Only `group_PDB == "ATOM"` is kept.
-- Only model `1` is kept if the model column is present.
-- Only altLoc `.` or `A` (and `?` treated as missing) is kept if the altLoc column is present.
-- Non-backbone atoms are ignored (`AtomName::from_label_atom_id` must match).
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `gzip` | yes | transparent `.gz`, including multi-member `bgzip` output |
+| `zlib-rs` | no | swaps flate2's backend for `zlib-rs`, still pure Rust; about 12% off the wall time of a large gzipped read |
+| `serde` | no | `Serialize` / `Deserialize` on the data model; `ChainId` and `CompId` are strings |
 
-Ordering guarantees:
-- Chains preserve original `label_asym_id` ordering as they appear in the file.
-- Residues are sorted by `label_seq_id` within each chain.
-- Atoms are emitted in file order within each residue.
+## Build flags
+
+The crate detects AVX2, AVX-512 and NEON at run time and picks the scanner once
+per reader, so the published artifacts stay portable. Do not add
+`-C target-cpu=native` or `-C target-feature=+avx2` unless you control the
+machine that runs the result.
+
+The manifest deliberately sets no `[profile.release]`: profile settings in a
+library are ignored when it is built as a dependency, and `panic = "abort"`
+would break `catch_unwind` for anyone who did pick them up.
 
 ## Non-goals
 
 - No secondary structure, bonds, or geometry validation.
-- No exposure of CIF/STAR internals.
+- No nucleic acids: only protein backbone atom names are recognised.
+- No writing, and no exposure of CIF/STAR internals.
 
-## Example
+## License
 
-```rust
-use kira_mmcif::{read_structure, ProteinIR};
+MIT.
 
-let structure = read_structure("protein.cif")?;
-let protein_ir = ProteinIR::try_from(&structure)?;
+## Measured throughput
 
-println!("chains: {}", protein_ir.chains.len());
-println!("residues: {}", protein_ir.residues.len());
-println!("atoms: {}", protein_ir.atoms.x.len());
-# Ok::<(), Box<dyn std::error::Error>>(())
-```
+Release build, single thread, warm page cache, on one desktop x86-64 machine.
+Numbers are from reading the file end to end into a `Structure`.
+
+| Input | Size | Time | Throughput |
+| --- | --- | --- | --- |
+| RCSB `3J3Q.cif` (HIV capsid, 1356 chains, 1.25 M atoms kept) | 242 MB | 0.67 s | 362 MB/s |
+| Synthetic 21-column `_atom_site`, 1 M rows | 85 MB | 0.24 s | 356 MB/s |
+| The same file gzipped | 85 MB | 0.40 s | |
+| The same file gzipped, `zlib-rs` feature | 85 MB | 0.35 s | |
+
+Correctness on real files is checked against an independent reference reader.
+Chain, residue and atom counts agree exactly on 1CBS, 1EJG, 2HHB, 5PTI, 1IGT,
+1AON, 1BRR, 6VXX, 1MBN, the 1STP biological assembly, an AlphaFold model, and
+3J3Q. The RCSB BinaryCIF of an entry yields the same structure as its mmCIF.

@@ -1,5 +1,7 @@
-use crate::model::{AtomName, ChainId, Structure};
+use crate::model::{AtomName, ChainId, CompId, Structure};
 
+/// Flat, cache-friendly view of a single model. This is the stable contract for
+/// downstream analysis pipelines.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProteinIR {
@@ -15,16 +17,40 @@ pub struct AtomSoA {
     pub y: Vec<f32>,
     pub z: Vec<f32>,
     pub residue_idx: Vec<u32>,
+    /// `N=0, CA=1, C=2, O=3, CB=4, OXT=5`; see [`AtomName::as_u8`].
     pub atom_kind: Vec<u8>,
+    /// `B_iso_or_equiv`, which is where predictors write pLDDT.
+    pub b_factor: Vec<f32>,
+    pub occupancy: Vec<f32>,
+}
+
+impl AtomSoA {
+    pub fn len(&self) -> usize {
+        self.x.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResidueIR {
     pub chain_id: ChainId,
+    /// Amino-acid index; `255` for [`crate::ResidueName::UNK`].
     pub residue_name: u8,
-    /// Original `label_seq_id`. `i32::MIN` reserved for missing (`.`).
+    /// The component id as written, e.g. `MSE` for a residue reported as `MET`.
+    pub comp_id: CompId,
+    /// `label_seq_id`. `i32::MIN` reserved for missing (`.`).
     pub residue_number: i32,
+    /// `auth_seq_id`, the numbering used by PyMOL, DSSP and the literature.
+    /// `i32::MIN` reserved for missing.
+    pub auth_residue_number: i32,
+    /// `pdbx_PDB_ins_code`; `0` when absent.
+    pub ins_code: u8,
+    /// The residue came from `HETATM` rows, i.e. it is a modified component.
+    pub het: bool,
     pub atom_offset: u32,
     pub atom_count: u32,
     pub has_n: bool,
@@ -38,6 +64,7 @@ pub struct ResidueIR {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainIR {
     pub chain_id: ChainId,
+    pub auth_chain_id: ChainId,
     pub residue_start: u32,
     pub residue_end: u32,
 }
@@ -45,6 +72,16 @@ pub struct ChainIR {
 impl ChainIR {
     pub fn residue_count(&self) -> u32 {
         self.residue_end.saturating_sub(self.residue_start)
+    }
+}
+
+impl ProteinIR {
+    /// One-letter sequence of a chain, `X` for unknown residues.
+    pub fn chain_sequence(&self, chain: &ChainIR) -> String {
+        (chain.residue_start..chain.residue_end)
+            .filter_map(|i| self.residues.get(i as usize))
+            .map(|r| crate::ResidueName::from_index(r.residue_name).one_letter() as char)
+            .collect()
     }
 }
 
@@ -58,12 +95,22 @@ impl TryFrom<&Structure> for ProteinIR {
             ));
         }
         let model = &structure.models[0];
-        let mut atoms = AtomSoA::default();
-        let mut residues = Vec::new();
-        let mut chains = Vec::new();
+        let atom_total = structure.atom_count();
+        let residue_total = structure.residue_count();
+
+        let mut atoms = AtomSoA {
+            x: Vec::with_capacity(atom_total),
+            y: Vec::with_capacity(atom_total),
+            z: Vec::with_capacity(atom_total),
+            residue_idx: Vec::with_capacity(atom_total),
+            atom_kind: Vec::with_capacity(atom_total),
+            b_factor: Vec::with_capacity(atom_total),
+            occupancy: Vec::with_capacity(atom_total),
+        };
+        let mut residues = Vec::with_capacity(residue_total);
+        let mut chains = Vec::with_capacity(model.chains.len());
 
         for chain in &model.chains {
-            let chain_id = chain.id;
             let residue_start = residues.len() as u32;
 
             for residue in &chain.residues {
@@ -79,20 +126,27 @@ impl TryFrom<&Structure> for ProteinIR {
                     atoms.z.push(atom.z);
                     atoms.residue_idx.push(residues.len() as u32);
                     atoms.atom_kind.push(atom.name.as_u8());
+                    atoms.b_factor.push(atom.b_factor);
+                    atoms.occupancy.push(atom.occupancy);
 
                     match atom.name {
                         AtomName::N => has_n = true,
                         AtomName::CA => has_ca = true,
                         AtomName::C => has_c = true,
                         AtomName::O => has_o = true,
+                        _ => {}
                     }
                 }
 
                 let atom_count = atoms.x.len() as u32 - atom_offset;
                 residues.push(ResidueIR {
-                    chain_id,
+                    chain_id: chain.id,
                     residue_name: residue.name.as_u8(),
+                    comp_id: residue.comp_id,
                     residue_number: residue.seq_id.unwrap_or(i32::MIN),
+                    auth_residue_number: residue.auth_seq_id.unwrap_or(i32::MIN),
+                    ins_code: residue.ins_code.unwrap_or(0),
+                    het: residue.het,
                     atom_offset,
                     atom_count,
                     has_n,
@@ -103,7 +157,8 @@ impl TryFrom<&Structure> for ProteinIR {
             }
 
             chains.push(ChainIR {
-                chain_id,
+                chain_id: chain.id,
+                auth_chain_id: chain.auth_id,
                 residue_start,
                 residue_end: residues.len() as u32,
             });
