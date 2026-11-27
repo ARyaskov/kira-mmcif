@@ -129,3 +129,95 @@ fn missing_or_invalid_occupancy_cannot_outvote_a_reported_value() {
         assert!(read_structure_from_bytes(bytes, &ReadOptions::strict()).is_err());
     }
 }
+
+#[test]
+fn molstar_unicode_offsets_match_text_metadata() {
+    let opts = ReadOptions::strict().modelcif_metrics(true);
+    let cif = include_bytes!("fixtures/interop/molstar-unicode.cif");
+    let bcif = include_bytes!("fixtures/interop/molstar-unicode.bcif");
+    let text = read_mmcif_from(cif.as_slice(), &opts).unwrap();
+    let binary = read_bcif_from_bytes(bcif, &opts).unwrap();
+    let names: Vec<_> = binary
+        .modelcif_local_metrics
+        .iter()
+        .map(|metric| metric.name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("μ-score"), Some("score 🧪")]);
+    assert_eq!(binary.modelcif_local_metrics, text.modelcif_local_metrics);
+}
+
+fn binary_coordinate_columns() -> Vec<(&'static str, Msg)> {
+    vec![
+        ("label_atom_id", build_string_array_encoded(&["CA"])),
+        ("label_comp_id", build_string_array_encoded(&["ALA"])),
+        ("label_asym_id", build_string_array_encoded(&["A"])),
+        ("label_seq_id", build_int_encoded(&[1])),
+        ("Cartn_y", build_int_encoded(&[0])),
+        ("Cartn_z", build_int_encoded(&[0])),
+    ]
+}
+
+#[test]
+fn integer_packing_checks_terminal_word_size_and_range() {
+    for (size, width, words, expected) in [
+        (1, 1, vec![255, 1], None),
+        (1, 1, vec![1, 255], Some("unterminated")),
+        (2, 1, vec![255, 1], Some("does not match srcSize")),
+        (1, 4, vec![u32::MAX, 1], Some("outside Int32")),
+    ] {
+        let data = if width == 1 {
+            words.into_iter().map(|word| word as u8).collect()
+        } else {
+            words.into_iter().flat_map(u32::to_le_bytes).collect()
+        };
+        let encoded = msg_map(vec![
+            (
+                "encoding",
+                Msg::Array(vec![
+                    msg_map(vec![
+                        ("kind", Msg::Str("IntegerPacking".into())),
+                        ("byteCount", Msg::Int(width)),
+                        ("isUnsigned", Msg::Bool(true)),
+                        ("srcSize", Msg::Int(size)),
+                    ]),
+                    msg_map(vec![
+                        ("kind", Msg::Str("ByteArray".into())),
+                        ("type", Msg::Int(if width == 1 { 4 } else { 6 })),
+                    ]),
+                ]),
+            ),
+            ("data", Msg::Bin(data)),
+        ]);
+        let mut columns = binary_coordinate_columns();
+        columns.push(("Cartn_x", encoded));
+        let bytes = build_bcif(1, columns);
+        let parsed = read_bcif_from_bytes(&bytes, &ReadOptions::strict());
+        if let Some(message) = expected {
+            assert!(parsed.unwrap_err().to_string().contains(message));
+        } else {
+            let structure = parsed.unwrap().structure;
+            assert_eq!(structure.models[0].chains[0].residues[0].atoms[0].x, 256.);
+        }
+    }
+}
+
+#[test]
+fn invalid_binary_cif_mask_names_the_field_and_row() {
+    let mut columns: Vec<_> = binary_coordinate_columns()
+        .into_iter()
+        .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.into())), ("data", data)]))
+        .collect();
+    columns.push(msg_map(vec![
+        ("name", Msg::Str("Cartn_x".into())),
+        ("data", build_int_encoded(&[100])),
+        ("mask", build_int_encoded(&[3])),
+    ]));
+    let bytes = build_bcif_columns(1, columns);
+    let error = read_bcif_from_bytes(&bytes, &ReadOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("invalid mask value 3 for Cartn_x at BinaryCIF row 1"),
+        "{error}"
+    );
+}

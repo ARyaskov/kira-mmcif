@@ -22,3 +22,11 @@ checked with Biotite 2.0.0 reading the BinaryCIF inputs. Both outputs were
 projected to protein backbone atoms before selecting one alternate per residue.
 Run `python3 scripts/update_interop_oracles.py` with those versions to regenerate
 the TSV files. The Rust tests run offline.
+
+The synthetic Unicode pair was generated with Mol* 5.13.1. Its BinaryCIF
+covers BMP and supplementary characters in two dictionary entries. Regenerate
+it with the Mol* CLI below, run from this directory.
+
+```sh
+node /path/to/molstar/lib/commonjs/cli/cif2bcif/index.js molstar-unicode.cif molstar-unicode.bcif
+```

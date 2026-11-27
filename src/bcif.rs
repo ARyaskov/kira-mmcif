@@ -754,7 +754,24 @@ fn decode_column(
             return Err(MmCifError::parse("BinaryCIF: mask length mismatch"));
         }
         budget.charge::<u8>(row_count)?;
-        Some(mask_ints.iter().map(|v| (*v).clamp(0, 255) as u8).collect())
+        Some(
+            mask_ints
+                .into_iter()
+                .enumerate()
+                .map(|(row, value)| match value {
+                    0..=2 => Ok(value as u8),
+                    _ => {
+                        let name = get_key(column, "name")
+                            .and_then(MpValue::as_str)
+                            .unwrap_or("<unnamed>");
+                        Err(MmCifError::parse(format!(
+                            "invalid mask value {value} for {name} at BinaryCIF row {}",
+                            row + 1
+                        )))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        )
     } else {
         None
     };
@@ -788,12 +805,13 @@ fn decode_raw_data(data: &MpValue, budget: &DecodeBudget) -> Result<DecodedData,
             budget.charge::<u8>(v.len())?;
             Ok(DecodedData::Bytes(v.to_vec()))
         }
-        MpValue::Str(v) => {
-            budget.charge::<u8>(v.len())?;
-            Ok(DecodedData::Bytes(v.as_bytes().to_vec()))
+        MpValue::Str(_) | MpValue::Unicode(_) => {
+            let value = data.as_str().unwrap();
+            budget.charge::<u8>(value.len())?;
+            Ok(DecodedData::Bytes(value.as_bytes().to_vec()))
         }
         MpValue::Array(items) => {
-            if items.iter().all(|v| matches!(v, MpValue::Str(_))) {
+            if items.iter().all(|v| v.as_str().is_some()) {
                 budget.charge::<Box<str>>(items.len())?;
                 budget.charge::<i32>(items.len())?;
                 for item in items {
@@ -1050,55 +1068,75 @@ fn decode_integer_packing(
     encoding: &MpValue,
     budget: &DecodeBudget,
 ) -> Result<DecodedData, MmCifError> {
-    let ints = data.into_ints(budget)?;
+    let len = data.len();
     let byte_count = get_key(encoding, "byteCount")
         .and_then(MpValue::as_i64)
         .ok_or_else(|| MmCifError::parse("IntegerPacking: missing byteCount"))?;
     let is_unsigned = get_key(encoding, "isUnsigned")
         .and_then(MpValue::as_bool)
-        .unwrap_or(false);
-
-    if !(byte_count == 1 || byte_count == 2 || byte_count == 4) {
+        .ok_or_else(|| MmCifError::parse("IntegerPacking: missing isUnsigned"))?;
+    if !matches!(byte_count, 1 | 2 | 4) {
         return Err(MmCifError::UnsupportedEncoding(format!(
             "IntegerPacking.byteCount={byte_count}"
         )));
     }
-
-    let bits = byte_count as u32 * 8;
-    let unsigned_limit = ((1i64 << bits) - 1) as i32;
-    let signed_upper = ((1i64 << (bits - 1)) - 1) as i32;
-    let signed_lower = (-(1i64 << (bits - 1))) as i32;
-    let hint = get_key(encoding, "srcSize")
+    let expected = get_key(encoding, "srcSize")
         .and_then(MpValue::as_usize)
-        .unwrap_or(ints.len())
-        .min(ints.len());
-    budget.charge::<i32>(hint)?;
-    let mut out: Vec<i32> = Vec::with_capacity(hint);
-    let mut acc: i32 = 0;
-
-    for v in ints {
-        if is_unsigned {
-            if v == unsigned_limit {
-                acc = acc.wrapping_add(v);
-                continue;
-            }
-        } else if v == signed_upper || v == signed_lower {
-            acc = acc.wrapping_add(v);
-            continue;
-        }
-        if out.len() >= hint {
-            budget.charge::<i32>(1)?;
-        }
-        out.push(acc.wrapping_add(v));
-        acc = 0;
-        if out.len() > MAX_DECODED_ELEMENTS {
-            return Err(MmCifError::ResourceLimit(
-                "IntegerPacking: decoded output exceeds limit",
+        .filter(|expected| *expected <= len)
+        .ok_or_else(|| MmCifError::parse("IntegerPacking: invalid srcSize"))?;
+    if expected > MAX_DECODED_ELEMENTS {
+        return Err(MmCifError::ResourceLimit(
+            "IntegerPacking: decoded output exceeds limit",
+        ));
+    }
+    let bits = byte_count as u32 * 8;
+    let (low, high) = if is_unsigned {
+        (0, (1i64 << bits) - 1)
+    } else {
+        let sign = 1i64 << (bits - 1);
+        (-sign, sign - 1)
+    };
+    budget.charge::<i32>(expected)?;
+    let mut output = Vec::with_capacity(expected);
+    let mut accumulator = 0i64;
+    let mut pending = false;
+    for row in 0..len {
+        let word = match &data {
+            DecodedData::Ints(values) => i64::from(values[row]),
+            DecodedData::WideInts(values) => values[row],
+            _ => return Err(MmCifError::parse("IntegerPacking: expected numeric words")),
+        };
+        if !(low..=high).contains(&word) {
+            return Err(MmCifError::parse(
+                "IntegerPacking: word outside encoding range",
             ));
         }
+        accumulator = accumulator
+            .checked_add(word)
+            .ok_or_else(|| MmCifError::parse("IntegerPacking: accumulator overflow"))?;
+        pending = word == high || (!is_unsigned && word == low);
+        if !pending {
+            if output.len() == expected {
+                return Err(MmCifError::parse(
+                    "IntegerPacking: decoded count exceeds srcSize",
+                ));
+            }
+            output.push(
+                i32::try_from(accumulator)
+                    .map_err(|_| MmCifError::parse("IntegerPacking: value outside Int32 range"))?,
+            );
+            accumulator = 0;
+        }
     }
-
-    Ok(DecodedData::Ints(out))
+    if pending {
+        return Err(MmCifError::parse("IntegerPacking: unterminated value"));
+    }
+    if output.len() != expected {
+        return Err(MmCifError::parse(
+            "IntegerPacking: decoded count does not match srcSize",
+        ));
+    }
+    Ok(DecodedData::Ints(output))
 }
 
 fn decode_string_array(
@@ -1123,11 +1161,16 @@ fn decode_string_array(
         ));
     }
 
-    let string_bytes: &[u8] = match get_key(encoding, "stringData") {
-        Some(MpValue::Str(text)) => text.as_bytes(),
-        Some(MpValue::Bin(bytes)) => bytes,
-        _ => return Err(MmCifError::parse("StringArray: missing stringData")),
+    let string_data = get_key(encoding, "stringData")
+        .ok_or_else(|| MmCifError::parse("StringArray: missing stringData"))?;
+    let text = match string_data {
+        MpValue::Bin(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| MmCifError::parse("StringArray: invalid UTF-8"))?,
+        value => value
+            .as_str()
+            .ok_or_else(|| MmCifError::parse("StringArray: invalid stringData"))?,
     };
+    let string_bytes = text.as_bytes();
     if string_bytes.len() > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit(
             "StringArray: string data exceeds limit",
@@ -1143,7 +1186,7 @@ fn decode_string_array(
     for enc in offset_enc.iter().rev() {
         decoded_offsets = apply_encoding(decoded_offsets, enc, budget)?;
     }
-    let offsets = decoded_offsets.into_ints(budget)?;
+    let mut offsets = decoded_offsets.into_ints(budget)?;
     // A single offset means an empty dictionary, which is how encoders write a
     // column whose every row is `.` or `?` (a structure with no alternate
     // locations, for instance). Only a completely absent offsets array is bad.
@@ -1156,6 +1199,7 @@ fn decode_string_array(
         ));
     }
 
+    normalize_string_offsets(text, &mut offsets)?;
     // The dictionary is kept as-is and rows reference it by index, so a column
     // of a million `ALA`s costs a million `i32`s rather than a million `String`s.
     budget.charge::<Box<str>>(offsets.len() - 1)?;
@@ -1178,7 +1222,7 @@ fn decode_string_array(
     }
 
     for &index in &indices {
-        if index >= dict.len() as i32 {
+        if index < -1 || index >= dict.len() as i32 {
             return Err(MmCifError::parse(
                 "StringArray: dictionary index out of range",
             ));
@@ -1186,6 +1230,38 @@ fn decode_string_array(
     }
 
     Ok(DecodedData::Strings(StringColumn { dict, indices }))
+}
+
+/// Mol* uses UTF-16 code-unit offsets. Accept byte-offset dictionaries too.
+fn normalize_string_offsets(text: &str, offsets: &mut [i32]) -> Result<(), MmCifError> {
+    let error = || MmCifError::parse("StringArray: invalid offsets");
+    if offsets.first() != Some(&0) || !offsets.is_sorted() {
+        return Err(error());
+    }
+    let last = usize::try_from(*offsets.last().ok_or_else(error)?).map_err(|_| error())?;
+    if last == text.len() {
+        return Ok(());
+    }
+    let utf16 = last == text.encode_utf16().count();
+    if !utf16 && last != text.chars().count() {
+        return Err(error());
+    }
+    let mut units = 0;
+    let mut bytes = 0;
+    let mut chars = text.chars();
+    for offset in offsets {
+        let wanted = *offset as usize;
+        while units < wanted {
+            let ch = chars.next().ok_or_else(error)?;
+            units += if utf16 { ch.len_utf16() } else { 1 };
+            bytes += ch.len_utf8();
+        }
+        if units != wanted {
+            return Err(error());
+        }
+        *offset = i32::try_from(bytes).map_err(|_| error())?;
+    }
+    Ok(())
 }
 
 /// A dictionary-encoded string column. Negative indices mean "empty".
@@ -1259,17 +1335,18 @@ enum MpValue<'a> {
     F32(f32),
     F64(f64),
     Str(&'a str),
+    Unicode(String),
     Bin(&'a [u8]),
     Array(Vec<MpValue<'a>>),
     Map(Vec<(MpValue<'a>, MpValue<'a>)>),
 }
 
-impl<'a> MpValue<'a> {
-    fn as_str(&self) -> Option<&'a str> {
-        if let Self::Str(v) = self {
-            Some(v)
-        } else {
-            None
+impl MpValue<'_> {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(value) => Some(value),
+            Self::Unicode(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -1317,7 +1394,7 @@ fn get_key<'v, 'a>(value: &'v MpValue<'a>, key: &str) -> Option<&'v MpValue<'a>>
         return None;
     };
     entries.iter().find_map(|(k, v)| match k {
-        MpValue::Str(name) if *name == key => Some(v),
+        key_value if key_value.as_str() == Some(key) => Some(v),
         _ => None,
     })
 }
@@ -1346,7 +1423,7 @@ fn parse_msgpack<'a>(
         }
         0xa0..=0xbf => {
             let len = (marker & 0x1f) as usize;
-            Ok(MpValue::Str(read_str(bytes, pos, len)?))
+            read_str(bytes, pos, len, budget)
         }
         0xc0 => Ok(MpValue::Nil),
         0xc2 => Ok(MpValue::Bool(false)),
@@ -1375,15 +1452,15 @@ fn parse_msgpack<'a>(
         0xd3 => Ok(MpValue::Int(read_i64(bytes, pos)?)),
         0xd9 => {
             let len = read_u8(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_str(bytes, pos, len)?))
+            read_str(bytes, pos, len, budget)
         }
         0xda => {
             let len = read_u16(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_str(bytes, pos, len)?))
+            read_str(bytes, pos, len, budget)
         }
         0xdb => {
             let len = read_u32(bytes, pos)? as usize;
-            Ok(MpValue::Str(read_str(bytes, pos, len)?))
+            read_str(bytes, pos, len, budget)
         }
         0xdc => {
             let len = read_u16(bytes, pos)? as usize;
@@ -1455,9 +1532,51 @@ fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u
     Ok(slice)
 }
 
-fn read_str<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a str, MmCifError> {
+fn read_str<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+    len: usize,
+    budget: &DecodeBudget,
+) -> Result<MpValue<'a>, MmCifError> {
     let raw = read_bytes(bytes, pos, len)?;
-    std::str::from_utf8(raw).map_err(|_| MmCifError::parse("BinaryCIF: invalid UTF-8 string"))
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return Ok(MpValue::Str(text));
+    }
+
+    // Older/current Mol* writers can emit a CESU-8 pair for non-BMP characters.
+    // Accept paired surrogates only. All other malformed encodings remain errors.
+    budget.charge::<u8>(len)?;
+    let mut output = String::with_capacity(len);
+    let mut tail = raw;
+    let invalid = || MmCifError::parse("BinaryCIF: invalid UTF-8 string");
+    loop {
+        match std::str::from_utf8(tail) {
+            Ok(text) => {
+                output.push_str(text);
+                return Ok(MpValue::Unicode(output));
+            }
+            Err(error) => {
+                let (prefix, suffix) = tail.split_at(error.valid_up_to());
+                output.push_str(std::str::from_utf8(prefix).map_err(|_| invalid())?);
+                let [
+                    0xed,
+                    h @ 0xa0..=0xaf,
+                    a @ 0x80..=0xbf,
+                    0xed,
+                    l @ 0xb0..=0xbf,
+                    b @ 0x80..=0xbf,
+                    rest @ ..,
+                ] = suffix
+                else {
+                    return Err(invalid());
+                };
+                let high = (u32::from(*h & 0xf) << 6) | u32::from(*a & 0x3f);
+                let low = (u32::from(*l & 0xf) << 6) | u32::from(*b & 0x3f);
+                output.push(char::from_u32(0x1_0000 + (high << 10) + low).ok_or_else(invalid)?);
+                tail = rest;
+            }
+        }
+    }
 }
 
 fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, MmCifError> {

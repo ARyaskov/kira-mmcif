@@ -78,6 +78,7 @@ pub fn pdb_atom(
 #[derive(Clone)]
 pub enum Msg {
     Nil,
+    Bool(bool),
     Int(i64),
     Str(String),
     Bin(Vec<u8>),
@@ -88,6 +89,7 @@ pub enum Msg {
 pub fn enc(v: &Msg, out: &mut Vec<u8>) {
     match v {
         Msg::Nil => out.push(0xc0),
+        Msg::Bool(value) => out.push(if *value { 0xc3 } else { 0xc2 }),
         Msg::Int(i) if *i >= 0 && *i <= 127 => out.push(*i as u8),
         Msg::Int(i) if (-32..=-1).contains(i) => out.push(*i as i8 as u8),
         Msg::Int(i) if *i >= 0 && *i <= u8::MAX as i64 => {
