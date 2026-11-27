@@ -31,9 +31,10 @@ let ir = ProteinIR::try_from(&structure)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`read_structure` picks the format from the file name and, when the extension is
-absent or wrong, from the file's own leading bytes. Gzip is detected the same
-way, so a `.gz` suffix is not required.
+`read_structure` detects the format from the leading bytes and uses the
+file name when the bytes are inconclusive. Gzip is detected by its signature.
+Text mmCIF and PDB are streamed through gzip decompression.
+`read_structure_from` provides the same detection for any `BufRead` stream.
 
 ### Reading from memory
 

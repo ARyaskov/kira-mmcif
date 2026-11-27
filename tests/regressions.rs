@@ -505,9 +505,11 @@ fn error_variants_can_be_matched_with_a_wildcard() {
 #[test]
 fn format_is_decided_by_content_not_extension() {
     let bcif = build_atom_site_bcif();
-    let f = write_temp("structure.dat", &bcif);
-    let s = read_structure(&f.path).expect("sniffed as bcif");
-    assert_eq!(s.atom_count(), 4);
+    for name in ["structure.dat", "structure.cif", "structure.pdb"] {
+        let f = write_temp(name, &bcif);
+        let s = read_structure(&f.path).expect("sniffed as bcif");
+        assert_eq!(s.atom_count(), 4);
+    }
 
     assert_eq!(StructureFormat::sniff(&bcif), Some(StructureFormat::Bcif));
     assert_eq!(
@@ -975,4 +977,33 @@ fn model_selection_precedes_atom_filtering_in_each_format() {
             Err(MmCifError::ModelNotFound(9))
         ));
     }
+}
+
+#[test]
+fn format_detection_replays_prefix_from_short_reads() {
+    let cif = format!("{HDR}ATOM N ALA A 1 1.0 2.0 3.0\n");
+    let reader = std::io::BufReader::with_capacity(1, cif.as_bytes());
+    let parsed = kira_mmcif::read_structure_from(reader, &ReadOptions::strict()).unwrap();
+    assert_eq!(parsed.structure.atom_count(), 1);
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn gzip_stream_detects_content_and_validates_trailer_after_first_block() {
+    use std::io::Write;
+    let cif = format!("{HDR}ATOM N ALA A 1 1.0 2.0 3.0\ndata_second\n");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(cif.as_bytes()).unwrap();
+    encoder.write_all(&vec![b' '; 512_000]).unwrap();
+    let mut gzip = encoder.finish().unwrap();
+    let temp = write_temp("wrong.pdb.gz", &gzip);
+    let parsed = read_structure_with_options(&temp.path, &ReadOptions::strict()).unwrap();
+    assert_eq!(parsed.structure.atom_count(), 1);
+
+    let crc_byte = gzip.len() - 8;
+    gzip[crc_byte] ^= 1;
+    assert!(matches!(
+        read_structure_from_bytes(&gzip, &ReadOptions::strict()),
+        Err(MmCifError::Io(_))
+    ));
 }

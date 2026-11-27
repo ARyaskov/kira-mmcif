@@ -40,7 +40,7 @@ pub mod residues;
 pub use error::{MmCifError, ParseError, Warning};
 pub use formats::{
     StructureFormat, read_bcif_from_bytes, read_bcif_structure, read_bytes_as, read_mmcif_from,
-    read_mmcif_structure, read_pdb_from, read_pdb_structure, read_structure,
+    read_mmcif_structure, read_pdb_from, read_pdb_structure, read_structure, read_structure_from,
     read_structure_from_bytes, read_structure_with_format, read_structure_with_options,
 };
 pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR};

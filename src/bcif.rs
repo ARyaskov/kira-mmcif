@@ -5,9 +5,6 @@
 //! string columns keep their dictionary instead of being expanded into one
 //! `String` per row.
 
-use std::io::Read;
-use std::path::Path;
-
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
@@ -27,16 +24,6 @@ const MAX_TRUSTED_LEN: usize = 64;
 
 /// Hard upper bound on msgpack nesting depth.
 const MAX_MSGPACK_DEPTH: u32 = 64;
-
-pub(crate) fn read_bcif_path<P: AsRef<Path>>(
-    path: P,
-    opts: &ReadOptions,
-) -> Result<ParsedStructure, MmCifError> {
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    parse_bcif(&bytes, opts)
-}
 
 pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStructure, MmCifError> {
     let opts = opts.clone();

@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 use crate::bcif;
@@ -61,8 +61,8 @@ impl StructureFormat {
     }
 }
 
-/// Reads a structure, choosing the format from the file name and, when that is
-/// inconclusive, from the file's own leading bytes. `.gz` inputs are
+/// Reads a structure, choosing the format from the leading bytes and using the
+/// file name when the bytes are inconclusive. `.gz` inputs are
 /// decompressed transparently.
 pub fn read_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
     Ok(read_structure_with_options(path, &ReadOptions::default())?.structure)
@@ -74,30 +74,29 @@ pub fn read_structure_with_options<P: AsRef<Path>>(
     path: P,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    let path = path.as_ref();
-    let format = match detect_format(path)? {
-        Some(format) => format,
-        None => {
-            return Err(MmCifError::UnsupportedFormat(format!(
-                "cannot tell what {} is; pass the format explicitly",
-                path.display()
-            )));
-        }
-    };
-    read_path(path, format, opts)
+    read_path(
+        path.as_ref(),
+        FormatChoice::Detect(format_from_extension(path.as_ref())),
+        opts,
+    )
 }
 
 pub fn read_structure_with_format<P: AsRef<Path>>(
     path: P,
     format: StructureFormat,
 ) -> Result<Structure, MmCifError> {
-    Ok(read_path(path.as_ref(), format, &ReadOptions::default())?.structure)
+    Ok(read_path(
+        path.as_ref(),
+        FormatChoice::Explicit(format),
+        &ReadOptions::default(),
+    )?
+    .structure)
 }
 
 pub fn read_mmcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
     Ok(read_path(
         path.as_ref(),
-        StructureFormat::Mmcif,
+        FormatChoice::Explicit(StructureFormat::Mmcif),
         &ReadOptions::default(),
     )?
     .structure)
@@ -106,14 +105,19 @@ pub fn read_mmcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifE
 pub fn read_bcif_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
     Ok(read_path(
         path.as_ref(),
-        StructureFormat::Bcif,
+        FormatChoice::Explicit(StructureFormat::Bcif),
         &ReadOptions::default(),
     )?
     .structure)
 }
 
 pub fn read_pdb_structure<P: AsRef<Path>>(path: P) -> Result<Structure, MmCifError> {
-    Ok(read_path(path.as_ref(), StructureFormat::Pdb, &ReadOptions::default())?.structure)
+    Ok(read_path(
+        path.as_ref(),
+        FormatChoice::Explicit(StructureFormat::Pdb),
+        &ReadOptions::default(),
+    )?
+    .structure)
 }
 
 /// Reads an in-memory buffer, sniffing the format (including gzip) from its
@@ -123,13 +127,19 @@ pub fn read_structure_from_bytes(
     bytes: &[u8],
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
+    let choice = FormatChoice::Detect(None);
     if is_gzip_magic(bytes) {
-        let decompressed = gunzip(bytes)?;
-        return read_structure_from_bytes(&decompressed, opts);
+        return read_gzip(bytes, choice, opts);
     }
-    let format = StructureFormat::sniff(bytes)
-        .ok_or_else(|| MmCifError::UnsupportedFormat("unrecognised buffer".to_string()))?;
-    read_bytes_as(bytes, format, opts)
+    read_bytes_as(bytes, choice.select(bytes)?, opts)
+}
+
+/// Reads a stream, detecting gzip and the structure format from its contents.
+pub fn read_structure_from<R: BufRead>(
+    reader: R,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    read_input(reader, FormatChoice::Detect(None), opts)
 }
 
 /// Reads an in-memory buffer with a known format. The buffer must not be gzip
@@ -170,111 +180,123 @@ pub fn read_bcif_from_bytes(
     bcif::parse_bcif(bytes, opts)
 }
 
+#[derive(Clone, Copy)]
+enum FormatChoice {
+    Explicit(StructureFormat),
+    Detect(Option<StructureFormat>),
+}
+
+impl FormatChoice {
+    fn select(self, bytes: &[u8]) -> Result<StructureFormat, MmCifError> {
+        match self {
+            Self::Explicit(format) => Ok(format),
+            Self::Detect(extension) => {
+                StructureFormat::sniff(bytes).or(extension).ok_or_else(|| {
+                    MmCifError::UnsupportedFormat(
+                        "unrecognized input; pass the format explicitly".into(),
+                    )
+                })
+            }
+        }
+    }
+}
+
 fn read_path(
     path: &Path,
+    choice: FormatChoice,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, File::open(path)?);
+    read_input(reader, choice, opts)
+}
+
+fn read_input<R: BufRead>(
+    mut reader: R,
+    choice: FormatChoice,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let mut magic = [0; 2];
+    let count = read_full(&mut reader, &mut magic)?;
+    let magic = &magic[..count];
+    let reader = magic.chain(reader);
+    if is_gzip_magic(magic) {
+        read_gzip(reader, choice, opts)
+    } else {
+        read_payload(reader, choice, opts)
+    }
+}
+
+#[cfg(feature = "gzip")]
+fn read_gzip<R: BufRead>(
+    reader: R,
+    choice: FormatChoice,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    let decoder = flate2::bufread::MultiGzDecoder::new(reader);
+    let mut reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, decoder);
+    let parsed = read_payload(&mut reader, choice, opts)?;
+    // Text parsing may stop after the selected block. Finish validating gzip trailers.
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(parsed)
+}
+
+#[cfg(not(feature = "gzip"))]
+fn read_gzip<R: BufRead>(
+    _reader: R,
+    _choice: FormatChoice,
+    _opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    Err(MmCifError::UnsupportedFormat(
+        "gzip support not enabled (build with feature `gzip`)".into(),
+    ))
+}
+
+fn read_payload<R: BufRead>(
+    mut reader: R,
+    choice: FormatChoice,
+    opts: &ReadOptions,
+) -> Result<ParsedStructure, MmCifError> {
+    if let FormatChoice::Explicit(format) = choice {
+        return parse_reader(reader, format, opts);
+    }
+
+    let mut head = [0; 1024];
+    let count = read_full(&mut reader, &mut head)?;
+    let head = &head[..count];
+    parse_reader(head.chain(reader), choice.select(head)?, opts)
+}
+
+fn parse_reader<R: BufRead>(
+    mut reader: R,
     format: StructureFormat,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    if file_is_gzipped(path)? {
-        let bytes = gunzip_file(path)?;
-        return read_bytes_as(&bytes, format, opts);
-    }
     match format {
-        StructureFormat::Bcif => bcif::read_bcif_path(path, opts),
-        StructureFormat::Mmcif => {
-            let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, File::open(path)?);
-            parser::parse_mmcif(reader, opts)
-        }
-        StructureFormat::Pdb => {
-            let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, File::open(path)?);
-            pdb::parse_pdb(reader, opts)
+        StructureFormat::Mmcif => parser::parse_mmcif(reader, opts),
+        StructureFormat::Pdb => pdb::parse_pdb(reader, opts),
+        StructureFormat::Bcif => {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            bcif::parse_bcif(&bytes, opts)
         }
     }
-}
-
-#[cfg(feature = "gzip")]
-fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, MmCifError> {
-    // MultiGzDecoder, not GzDecoder: `bgzip` output and concatenated archives
-    // are several gzip members in one file, and a single-member decoder stops
-    // silently after the first one.
-    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-#[cfg(not(feature = "gzip"))]
-fn gunzip(_bytes: &[u8]) -> Result<Vec<u8>, MmCifError> {
-    Err(MmCifError::UnsupportedFormat(
-        "gzip support not enabled (build with feature `gzip`)".to_string(),
-    ))
-}
-
-#[cfg(feature = "gzip")]
-fn gunzip_file(path: &Path) -> Result<Vec<u8>, MmCifError> {
-    let file = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, File::open(path)?);
-    let mut decoder = flate2::read::MultiGzDecoder::new(file);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
-}
-
-#[cfg(not(feature = "gzip"))]
-fn gunzip_file(_path: &Path) -> Result<Vec<u8>, MmCifError> {
-    Err(MmCifError::UnsupportedFormat(
-        "gzip support not enabled (build with feature `gzip`)".to_string(),
-    ))
 }
 
 fn is_gzip_magic(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
-}
-
-fn file_is_gzipped(path: &Path) -> Result<bool, MmCifError> {
-    let mut file = File::open(path)?;
-    let mut magic = [0u8; 2];
-    let read = read_full(&mut file, &mut magic)?;
-    Ok(read == 2 && magic[0] == 0x1f && magic[1] == 0x8b)
+    bytes.starts_with(&[0x1f, 0x8b])
 }
 
 fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, MmCifError> {
     let mut filled = 0;
     while filled < buf.len() {
-        match reader.read(&mut buf[filled..])? {
-            0 => break,
-            n => filled += n,
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(filled)
-}
-
-/// Picks a format from the extension, falling back to the file's leading bytes.
-fn detect_format(path: &Path) -> Result<Option<StructureFormat>, MmCifError> {
-    if let Some(format) = format_from_extension(path) {
-        return Ok(Some(format));
-    }
-    let mut file = File::open(path)?;
-    let mut head = [0u8; 1024];
-    let read = read_full(&mut file, &mut head)?;
-    let head = &head[..read];
-    if is_gzip_magic(head) {
-        file.seek(SeekFrom::Start(0))?;
-        // Only the first member is needed to identify the payload.
-        #[cfg(feature = "gzip")]
-        {
-            let mut decoder = flate2::read::MultiGzDecoder::new(file);
-            let mut probe = [0u8; 1024];
-            let read = read_full(&mut decoder, &mut probe)?;
-            return Ok(StructureFormat::sniff(&probe[..read]));
-        }
-        #[cfg(not(feature = "gzip"))]
-        {
-            return Err(MmCifError::UnsupportedFormat(
-                "gzip support not enabled (build with feature `gzip`)".to_string(),
-            ));
-        }
-    }
-    Ok(StructureFormat::sniff(head))
 }
 
 fn format_from_extension(path: &Path) -> Option<StructureFormat> {
