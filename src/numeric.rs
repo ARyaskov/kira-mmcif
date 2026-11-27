@@ -84,35 +84,53 @@ pub(crate) fn parse_f32(token: &[u8]) -> Option<f32> {
 /// Parses a sequence-id style token.
 #[inline]
 pub(crate) fn parse_i32(token: &[u8]) -> Option<i32> {
-    if token.is_empty() {
-        return None;
+    let text = std::str::from_utf8(token).ok()?;
+    if let Ok(value) = text.parse() {
+        return Some(value);
     }
-    let (negative, digits) = match token[0] {
-        b'-' => (true, &token[1..]),
-        b'+' => (false, &token[1..]),
-        _ => (false, token),
+
+    // Some writers use decimal notation for integral fields. Check it exactly.
+    let (negative, digits) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, text.trim_prefix('+'))
     };
-    if digits.is_empty() || digits.len() > 10 {
+    let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (digits, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = whole.bytes().chain(fraction.bytes());
+    if mantissa.is_empty() || mantissa == "." || !digits.clone().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let mut value: i64 = 0;
-    for &ch in digits {
-        if !ch.is_ascii_digit() {
-            // `1.0`, `2.000` and friends appear in model-number columns.
-            return parse_f32(token).and_then(|v| {
-                if v.fract() == 0.0 && v.abs() < i32::MAX as f32 {
-                    Some(v as i32)
-                } else {
-                    None
-                }
-            });
+    if digits.clone().all(|b| b == b'0') {
+        return Some(0);
+    }
+    let scale = i64::from(exponent) - i64::try_from(fraction.len()).ok()?;
+    let total = whole.len().checked_add(fraction.len())?;
+    let kept = if scale < 0 {
+        total.checked_sub(usize::try_from(-scale).ok()?)?
+    } else {
+        total
+    };
+    let mut value = 0i64;
+    for (index, byte) in digits.enumerate() {
+        if index >= kept {
+            if byte != b'0' {
+                return None;
+            }
+        } else {
+            value = value * 10 + i64::from(byte - b'0');
+            if value > 2_147_483_648 {
+                return None;
+            }
         }
-        value = value * 10 + (ch - b'0') as i64;
     }
-    if negative {
-        value = -value;
+    if scale > 0 {
+        value = value.checked_mul(10_i64.checked_pow(u32::try_from(scale).ok()?)?)?;
     }
-    i32::try_from(value).ok()
+    i32::try_from(if negative { -value } else { value }).ok()
 }
 
 /// Decodes a PDB hybrid-36 field (used for residue numbers past 9999 and atom

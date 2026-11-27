@@ -325,7 +325,7 @@ fn build(
             info.exact
         };
 
-        let [Some(x), Some(y), Some(z)] = [x.get(row), y.get(row), z.get(row)] else {
+        let [Ok(Some(x)), Ok(Some(y)), Ok(Some(z))] = [x.get(row), y.get(row), z.get(row)] else {
             let message = || {
                 format!(
                     "BinaryCIF atom_site row {}: missing or invalid coordinate",
@@ -333,6 +333,23 @@ fn build(
                 )
             };
             builder.bad_row(None, message())?;
+            continue;
+        };
+
+        let occupancy = occupancy
+            .as_ref()
+            .map_or(Ok(None), |column| column.get(row));
+        let b_factor = b_iso.as_ref().map_or(Ok(None), |column| column.get(row));
+        let (Ok(occupancy_value), Ok(b_factor_value)) = (occupancy, b_factor) else {
+            let field = if occupancy.is_err() {
+                "occupancy"
+            } else {
+                "B_iso_or_equiv"
+            };
+            builder.bad_row(
+                None,
+                format!("BinaryCIF atom_site row {}: invalid {field}", row + 1),
+            )?;
             continue;
         };
 
@@ -352,8 +369,8 @@ fn build(
                 x,
                 y,
                 z,
-                occupancy: occupancy.as_ref().and_then(|c| c.get(row)),
-                b_factor: b_iso.as_ref().and_then(|c| c.get(row)),
+                occupancy: occupancy_value,
+                b_factor: b_factor_value,
             },
             None,
         )?;
@@ -567,15 +584,25 @@ fn format_integer(value: i64, buf: &mut [u8; 20]) -> &str {
 struct FloatColumn<'a> {
     values: std::borrow::Cow<'a, [f32]>,
     mask: Option<&'a [u8]>,
+    strings: Option<&'a StringColumn>,
 }
 
 impl FloatColumn<'_> {
-    fn get(&self, row: usize) -> Option<f32> {
-        if self.mask.is_some_and(|mask| matches!(mask[row], 1 | 2)) {
-            return None;
+    fn get(&self, row: usize) -> Result<Option<f32>, ()> {
+        if self.mask.is_some_and(|mask| matches!(mask[row], 1 | 2))
+            || self.strings.is_some_and(|strings| {
+                let index = strings.indices[row];
+                index == -1
+                    || strings
+                        .dict
+                        .get(index as usize)
+                        .is_some_and(|value| crate::numeric::is_null(value.as_bytes()))
+            })
+        {
+            return Ok(None);
         }
         let value = self.values[row];
-        value.is_finite().then_some(value)
+        value.is_finite().then_some(Some(value)).ok_or(())
     }
 }
 
@@ -619,6 +646,10 @@ fn to_f32<'a>(
     Ok(FloatColumn {
         values,
         mask: column.mask.as_deref(),
+        strings: match &column.data {
+            DecodedData::Strings(strings) => Some(strings),
+            _ => None,
+        },
     })
 }
 
@@ -653,10 +684,8 @@ impl<'a> IntegerColumn<'a> {
                     let bytes = value.as_bytes();
                     if crate::numeric::is_null(bytes) {
                         Ok(None)
-                    } else if let Ok(value) = value.parse::<i32>() {
-                        Ok(Some(value))
                     } else {
-                        checked_float_integer(value.parse::<f64>().map_err(|_| ())?)
+                        crate::numeric::parse_i32(bytes).map(Some).ok_or(())
                     }
                 })
                 .collect(),

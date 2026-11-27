@@ -445,7 +445,7 @@ fn select_altloc(atoms: &mut SmallVec<[Atom; 4]>, policy: AltlocSelect) {
         let mut totals: SmallVec<[(u8, f64); 2]> = SmallVec::new();
         for atom in atoms.iter() {
             if let Some(id) = atom.altloc {
-                let occupancy = f64::from(atom.occupancy);
+                let occupancy = f64::from(atom.occupancy_value().unwrap_or(0.0));
                 if let Some((_, total)) = totals.iter_mut().find(|(alternate, _)| *alternate == id)
                 {
                     *total += occupancy;

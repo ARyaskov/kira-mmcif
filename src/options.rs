@@ -54,7 +54,7 @@ pub enum AltlocSelect {
     /// Keep common atoms and the first alternate identifier among retained atoms.
     FirstResidue,
     /// Keep common atoms and the alternate with the largest sum of retained
-    /// occupancies. Ties select the lowest alternate identifier.
+    /// occupancies. Missing values do not contribute. Ties select the lowest identifier.
     HighestOccupancy,
 }
 

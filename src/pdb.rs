@@ -38,7 +38,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
     let mut builder = StructureBuilder::new(opts.clone());
     let mut line = Vec::with_capacity(128);
     let mut line_no = 0u64;
-    let mut model_num = 1i32;
+    let mut model_num = Some(1);
+    let mut explicit_models = false;
     let mut saw_coordinates = false;
     let mut saw_any = false;
 
@@ -62,14 +63,19 @@ pub(crate) fn parse_pdb<R: BufRead>(
         }
 
         if record.len() >= 5 && record[..5].eq_ignore_ascii_case(b"MODEL") {
+            explicit_models = true;
             model_num = field(record, (10, 14))
                 .and_then(parse_i32)
-                .or_else(|| field(record, (6, record.len().min(80))).and_then(parse_i32))
-                .unwrap_or(model_num);
+                .or_else(|| field(record, (6, record.len().min(80))).and_then(parse_i32));
+            if model_num.is_none() {
+                builder.bad_row(Some(line_no), "invalid PDB MODEL serial")?;
+            }
             continue;
         }
         if record.len() >= 6 && record[..6].eq_ignore_ascii_case(b"ENDMDL") {
-            model_num = model_num.saturating_add(1);
+            if explicit_models {
+                model_num = None;
+            }
             continue;
         }
 
@@ -82,6 +88,10 @@ pub(crate) fn parse_pdb<R: BufRead>(
         };
 
         saw_coordinates = true;
+        let Some(model_num) = model_num else {
+            builder.bad_row(Some(line_no), "coordinate outside a valid PDB MODEL")?;
+            continue;
+        };
         if !builder.select_model(model_num) {
             continue;
         }
@@ -143,8 +153,23 @@ pub(crate) fn parse_pdb<R: BufRead>(
             continue;
         };
 
-        let occupancy = field(record, OCCUPANCY).and_then(parse_f32);
-        let b_factor = field(record, B_FACTOR).and_then(parse_f32);
+        let optional = |range| {
+            field(record, range)
+                .map(|value| parse_f32(value).ok_or(()))
+                .transpose()
+        };
+        let (occupancy, b_factor) = match (optional(OCCUPANCY), optional(B_FACTOR)) {
+            (Ok(occupancy), Ok(b_factor)) => (occupancy, b_factor),
+            (occupancy, _) => {
+                let column = if occupancy.is_err() {
+                    "occupancy"
+                } else {
+                    "B-factor"
+                };
+                builder.bad_row(Some(line_no), format!("invalid PDB {column}"))?;
+                continue;
+            }
+        };
 
         let residue_name = if opts.map_modified_residues {
             parent.unwrap_or(ResidueName::UNK)

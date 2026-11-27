@@ -344,7 +344,8 @@ struct RowAcc {
     coords_seen: u8,
     occupancy: Option<f32>,
     b_factor: Option<f32>,
-    model: i32,
+    model: Option<i32>,
+    model_error_line: Option<u64>,
     filtered: bool,
     error: Option<(Option<u64>, String)>,
 }
@@ -371,7 +372,8 @@ impl Default for RowAcc {
             coords_seen: 0,
             occupancy: None,
             b_factor: None,
-            model: 1,
+            model: Some(1),
+            model_error_line: None,
             filtered: false,
             error: None,
         }
@@ -488,8 +490,23 @@ impl RowAcc {
                     format!("invalid Cartn_z: {}", String::from_utf8_lossy(token)),
                 ),
             },
-            Field::Occupancy => self.occupancy = parse_f32(token),
-            Field::BIso => self.b_factor = parse_f32(token),
+            Field::Occupancy | Field::BIso if !value.quoted && is_null(token) => {}
+            Field::Occupancy | Field::BIso => {
+                if let Some(number) = parse_f32(token) {
+                    if field == Field::Occupancy {
+                        self.occupancy = Some(number);
+                    } else {
+                        self.b_factor = Some(number);
+                    }
+                } else {
+                    let column = if field == Field::Occupancy {
+                        "occupancy"
+                    } else {
+                        "B_iso_or_equiv"
+                    };
+                    self.fail(line, format!("invalid {column}"));
+                }
+            }
             Field::LabelAltId => {
                 self.altloc = if is_null(token) || token.is_empty() {
                     None
@@ -498,8 +515,13 @@ impl RowAcc {
                 };
             }
             Field::ModelNum => {
-                if let Some(v) = parse_i32(token) {
-                    self.model = v;
+                self.model = if !value.quoted && is_null(token) {
+                    Some(1)
+                } else {
+                    parse_i32(token)
+                };
+                if self.model.is_none() {
+                    self.model_error_line = Some(line);
                 }
             }
         }
@@ -510,7 +532,13 @@ impl RowAcc {
         builder: &mut StructureBuilder,
         line: Option<u64>,
     ) -> Result<(), MmCifError> {
-        if self.group == AtomGroup::Other || !builder.select_model(self.model) || self.filtered {
+        if self.group == AtomGroup::Other {
+            return Ok(());
+        }
+        let Some(model) = self.model else {
+            return builder.bad_row(self.model_error_line.or(line), "invalid pdbx_PDB_model_num");
+        };
+        if !builder.select_model(model) || self.filtered {
             return Ok(());
         }
         let Some(name) = self.name else {

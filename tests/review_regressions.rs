@@ -73,3 +73,59 @@ fn unidentified_residues_are_diagnosed_and_keep_local_boundaries() {
         Err(MmCifError::Parse(_))
     ));
 }
+
+#[test]
+fn bad_model_does_not_choose_or_pollute_a_valid_model() {
+    let cif = format!(
+        "{HDR}_atom_site.pdbx_PDB_model_num\nATOM N ALA A 1 1 0 0 1.00000000000000000001\nATOM N ALA A 1 7 0 0 7.0\n"
+    );
+    let lenient = read_mmcif_from(cif.as_bytes(), &ReadOptions::default()).unwrap();
+    assert_eq!(lenient.structure.models[0].num, 7);
+    assert_eq!(lenient.warnings.len(), 1);
+    assert!(read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).is_err());
+
+    let atom = pdb_atom(
+        "ATOM", 1, "CA", ' ', "ALA", 'A', "1", ' ', 7., 0., 0., 1., 0.,
+    );
+    let pdb = format!("MODEL     BAD!\n{atom}ENDMDL\nMODEL        7\n{atom}ENDMDL\n");
+    let lenient = read_pdb_from(pdb.as_bytes(), &ReadOptions::default()).unwrap();
+    assert_eq!(lenient.structure.models[0].num, 7);
+    assert_eq!(lenient.structure.atom_count(), 1);
+    assert!(read_pdb_from(pdb.as_bytes(), &ReadOptions::strict()).is_err());
+}
+
+#[test]
+fn missing_or_invalid_occupancy_cannot_outvote_a_reported_value() {
+    let cif = format!(
+        "{HDR}_atom_site.label_alt_id\n_atom_site.occupancy\n\
+        ATOM CA ALA A 1 1 0 0 A nonsense\nATOM CA ALA A 1 2 0 0 B .\nATOM CA ALA A 1 3 0 0 C 0.4\n"
+    );
+    let bcif = build_bcif(
+        3,
+        vec![
+            ("label_atom_id", build_string_array_encoded(&["CA"; 3])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 3])),
+            ("label_asym_id", build_string_array_encoded(&["A"; 3])),
+            ("label_seq_id", build_int_encoded(&[1; 3])),
+            ("label_alt_id", build_string_array_encoded(&["A", "B", "C"])),
+            (
+                "occupancy",
+                build_string_array_encoded(&["nonsense", ".", "0.4"]),
+            ),
+            ("Cartn_x", build_int_encoded(&[1, 2, 3])),
+            ("Cartn_y", build_int_encoded(&[0; 3])),
+            ("Cartn_z", build_int_encoded(&[0; 3])),
+        ],
+    );
+    for bytes in [cif.as_bytes(), &bcif] {
+        let lenient = read_structure_from_bytes(
+            bytes,
+            &ReadOptions::default().altloc(AltlocSelect::HighestOccupancy),
+        )
+        .unwrap();
+        let atom = &lenient.structure.models[0].chains[0].residues[0].atoms[0];
+        assert_eq!(atom.x, 3.0);
+        assert_eq!(lenient.warnings.len(), 1);
+        assert!(read_structure_from_bytes(bytes, &ReadOptions::strict()).is_err());
+    }
+}
