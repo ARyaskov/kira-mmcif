@@ -10,7 +10,7 @@ use std::io::BufRead;
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::read_text_line;
-use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
+use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{parse_f32, parse_hybrid36, parse_i32, trim_ascii};
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -208,7 +208,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
                 ins_code,
                 het,
                 name,
-                altloc,
+                altloc: altloc.map(AltlocId::Byte),
                 x,
                 y,
                 z,

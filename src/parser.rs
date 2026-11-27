@@ -2,7 +2,7 @@ use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::{TEXT_LIMIT, read_text_line};
 use crate::metadata::{Category, MetadataTables, metadata_value};
-use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
+use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -329,7 +329,7 @@ impl Field {
 struct RowAcc {
     group: AtomGroup,
     name: Option<AtomName>,
-    altloc: Option<u8>,
+    altloc: Option<AltlocId>,
     comp: CompId,
     comp_seen: bool,
     parent: Option<ResidueName>,
@@ -517,11 +517,12 @@ impl RowAcc {
                 }
             }
             Field::LabelAltId => {
-                self.altloc = if is_null(token) || token.is_empty() {
-                    None
-                } else {
-                    Some(token[0])
-                };
+                if value.quoted || !is_null(token) {
+                    match std::str::from_utf8(token) {
+                        Ok(value) => self.altloc = AltlocId::from_cif(value),
+                        Err(_) => self.fail(line, "invalid UTF-8 in label_alt_id"),
+                    }
+                }
             }
             Field::ModelNum => {
                 self.model = if !value.quoted && is_null(token) {
@@ -600,7 +601,7 @@ impl RowAcc {
                 ins_code: self.ins,
                 het: self.group == AtomGroup::Hetatm,
                 name,
-                altloc: self.altloc,
+                altloc: self.altloc.take(),
                 x: self.x,
                 y: self.y,
                 z: self.z,

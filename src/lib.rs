@@ -51,7 +51,7 @@ pub use ir::ProteinIrExchange;
 pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR, ResiduePositionIR};
 pub use metadata::{ModelCifLocalMetric, PolymerChain, PolymerObservation, PolymerPosition};
 pub use model::{
-    Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,
-    ResidueName, Structure,
+    AltlocId, Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model,
+    Residue, ResidueName, Structure,
 };
 pub use options::{AltlocSelect, AtomSet, ModelSelect, ParsedStructure, ReadLimits, ReadOptions};

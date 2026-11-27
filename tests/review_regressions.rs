@@ -329,3 +329,35 @@ fn pdb_ter_keeps_repeat_chain_ids_separate_and_preserves_order() {
     );
     assert_eq!(chains[1].residues[0].auth_seq_id, Some(42));
 }
+
+#[test]
+fn multi_character_alternates_survive_selection_and_ir_conversion() {
+    let cif = format!(
+        "{HDR}_atom_site.label_alt_id\n_atom_site.occupancy\n\
+        ATOM CA ALA A 1 1 0 0 A1 0.1\nATOM CA ALA A 1 2 0 0 A2 0.9\n"
+    );
+    let bcif = build_bcif(
+        2,
+        vec![
+            ("label_atom_id", build_string_array_encoded(&["CA"; 2])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 2])),
+            ("label_asym_id", build_string_array_encoded(&["A"; 2])),
+            ("label_seq_id", build_int_encoded(&[1; 2])),
+            ("label_alt_id", build_string_array_encoded(&["A1", "A2"])),
+            ("occupancy", build_float_encoded(&[0.1, 0.9])),
+            ("Cartn_x", build_int_encoded(&[1, 2])),
+            ("Cartn_y", build_int_encoded(&[0; 2])),
+            ("Cartn_z", build_int_encoded(&[0; 2])),
+        ],
+    );
+    for bytes in [cif.as_bytes(), &bcif] {
+        let opts = ReadOptions::strict().altloc(AltlocSelect::HighestOccupancy);
+        let parsed = read_structure_from_bytes(bytes, &opts).unwrap();
+        let ir = ProteinIR::try_from(&parsed.structure).unwrap();
+        assert_eq!(ir.atoms.x, [2.]);
+        assert_eq!(
+            ir.atoms.alternate_ids[0].as_ref().unwrap().as_bytes(),
+            b"A2"
+        );
+    }
+}

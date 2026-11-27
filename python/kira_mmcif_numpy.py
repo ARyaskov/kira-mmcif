@@ -87,7 +87,7 @@ def _from_exchange(document):
     residue_index = np.asarray(
         [_int(i, 0, len(residues) - 1) for i in atoms["residue_idx"]], dtype=np.uint32,
     )
-    alternates = atoms.get("altloc") or [None] * count
+    alternates = atoms.get("alternate_ids") or atoms.get("altloc") or [None] * count
     if len(atom_kind) != count or len(residue_index) != count or len(alternates) != count:
         raise ValueError("atom column lengths differ")
 
@@ -146,7 +146,7 @@ def _from_exchange(document):
         coordinates=coordinates,
         atom_kind=atom_kind,
         atom_residue_index=residue_index,
-        alternate_location=np.asarray([_code(value) for value in alternates], dtype="U1"),
+        alternate_location=np.asarray([value if isinstance(value, str) else _code(value) for value in alternates], dtype=str),
         occupancy=_masked(_float_column(atoms["occupancy"], count), atoms.get("occupancy_present")),
         b_factor=_masked(_float_column(atoms["b_factor"], count), atoms.get("b_factor_present")),
         residue_keys=tuple(keys),

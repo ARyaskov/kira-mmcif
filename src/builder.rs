@@ -11,8 +11,8 @@ use smallvec::SmallVec;
 use crate::error::{MmCifError, Warning};
 use crate::metadata::MetadataTables;
 use crate::model::{
-    Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,
-    ResidueName, Structure,
+    AltlocId, Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model,
+    Residue, ResidueName, Structure,
 };
 use crate::options::{AltlocSelect, ModelSelect, ParsedStructure, ReadOptions};
 
@@ -68,7 +68,7 @@ pub(crate) struct AtomRecord {
     pub ins_code: Option<u8>,
     pub het: bool,
     pub name: AtomName,
-    pub altloc: Option<u8>,
+    pub altloc: Option<AltlocId>,
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -241,7 +241,7 @@ impl StructureBuilder {
                     && !chain.residues[chain.last_pos as usize]
                         .atoms
                         .iter()
-                        .any(|atom| atom.name == record.name && atom.altloc == record.altloc);
+                        .any(|atom| atom.name == record.name && atom.altloc_id == record.altloc);
                 if !continues {
                     let index = self.next_anonymous;
                     self.next_anonymous = index
@@ -263,13 +263,14 @@ impl StructureBuilder {
 
         if residue.atoms.iter().any(|atom| {
             atom.name == record.name
-                && (self.opts.altloc == AltlocSelect::FirstAtom || atom.altloc == record.altloc)
+                && (self.opts.altloc == AltlocSelect::FirstAtom || atom.altloc_id == record.altloc)
         }) {
             return Ok(());
         }
         residue.atoms.push(Atom {
             name: record.name,
-            altloc: record.altloc,
+            altloc: record.altloc.as_ref().and_then(AltlocId::as_byte),
+            altloc_id: record.altloc,
             x: record.x,
             y: record.y,
             z: record.z,
@@ -455,13 +456,13 @@ impl ChainBuild {
 }
 
 fn select_altloc(atoms: &mut SmallVec<[Atom; 4]>, policy: AltlocSelect) {
-    let Some(first) = atoms.iter().find_map(|atom| atom.altloc) else {
+    let Some(first) = atoms.iter().find_map(|atom| atom.altloc_id.as_ref()) else {
         return;
     };
     let chosen = if policy == AltlocSelect::HighestOccupancy {
-        let mut totals: SmallVec<[(u8, f64); 2]> = SmallVec::new();
+        let mut totals: SmallVec<[(&AltlocId, f64); 2]> = SmallVec::new();
         for atom in atoms.iter() {
-            if let Some(id) = atom.altloc {
+            if let Some(id) = atom.altloc_id.as_ref() {
                 let occupancy = f64::from(atom.occupancy_value().unwrap_or(0.0));
                 if let Some((_, total)) = totals.iter_mut().find(|(alternate, _)| *alternate == id)
                 {
@@ -474,19 +475,22 @@ fn select_altloc(atoms: &mut SmallVec<[Atom; 4]>, policy: AltlocSelect) {
         totals
             .into_iter()
             .max_by(|(left_id, left), (right_id, right)| {
-                left.total_cmp(right).then_with(|| right_id.cmp(left_id))
+                left.total_cmp(right)
+                    .then_with(|| right_id.as_bytes().cmp(left_id.as_bytes()))
             })
             .map_or(first, |(id, _)| id)
     } else {
         first
     };
+    let chosen = chosen.clone();
     let common_names = atoms
         .iter()
-        .filter(|atom| atom.altloc.is_none())
+        .filter(|atom| atom.altloc_id.is_none())
         .fold(0u8, |bits, atom| bits | (1 << atom.name.as_u8()));
     atoms.retain(|atom| {
-        atom.altloc.is_none()
-            || (atom.altloc == Some(chosen) && common_names & (1 << atom.name.as_u8()) == 0)
+        atom.altloc_id.is_none()
+            || (atom.altloc_id.as_ref() == Some(&chosen)
+                && common_names & (1 << atom.name.as_u8()) == 0)
     });
 }
 

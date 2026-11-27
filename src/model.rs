@@ -141,12 +141,51 @@ impl Residue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// An alternate-conformation identifier, retaining full CIF tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(untagged)
+)]
+pub enum AltlocId {
+    Byte(u8),
+    Text(std::sync::Arc<str>),
+}
+
+impl AltlocId {
+    pub(crate) fn from_cif(value: &str) -> Option<Self> {
+        match value.as_bytes() {
+            [] => None,
+            [byte] => Some(Self::Byte(*byte)),
+            _ => Some(Self::Text(value.into())),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Byte(byte) => std::slice::from_ref(byte),
+            Self::Text(text) => text.as_bytes(),
+        }
+    }
+
+    pub fn as_byte(&self) -> Option<u8> {
+        match self.as_bytes() {
+            [byte] => Some(*byte),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Atom {
     pub name: AtomName,
     /// `label_alt_id` / PDB `altLoc`. `None` for `.` and `?`.
     pub altloc: Option<u8>,
+    /// Full identifier, including multi-character CIF values.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub altloc_id: Option<AltlocId>,
     pub x: f32,
     pub y: f32,
     pub z: f32,

@@ -9,7 +9,7 @@ use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::DecodeBudget;
 use crate::metadata::{Category, MetadataTables, metadata_value};
-use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
+use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -225,7 +225,13 @@ fn build(
     let altloc = decoded
         .label_alt_id
         .as_ref()
-        .map(|c| map_column(c, None, budget, first_char))
+        .map(|column| {
+            map_column(column, None, budget, |value| {
+                (!crate::numeric::is_null(value.as_bytes()))
+                    .then(|| AltlocId::from_cif(value))
+                    .flatten()
+            })
+        })
         .transpose()?;
     let ins_code = decoded
         .ins_code

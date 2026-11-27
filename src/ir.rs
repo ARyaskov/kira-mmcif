@@ -1,5 +1,5 @@
 use crate::error::MmCifError;
-use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, Structure};
+use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, Structure};
 
 /// Flat, cache-friendly view of a single model. This is the stable contract for
 /// downstream analysis pipelines.
@@ -26,6 +26,8 @@ pub struct AtomSoA {
     /// Selected alternate location for each atom. Old serialized records omit it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub altloc: Vec<Option<u8>>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub alternate_ids: Vec<Option<AltlocId>>,
     /// Raw `B_iso_or_equiv` or PDB B-factor field.
     pub b_factor: Vec<f32>,
     pub occupancy: Vec<f32>,
@@ -124,6 +126,7 @@ impl ProteinIR {
         ];
         let optional = [
             atoms.altloc.len(),
+            atoms.alternate_ids.len(),
             atoms.occupancy_present.len(),
             atoms.b_factor_present.len(),
         ];
@@ -309,6 +312,7 @@ impl TryFrom<&Structure> for ProteinIR {
             residue_idx: Vec::with_capacity(atom_total),
             atom_kind: Vec::with_capacity(atom_total),
             altloc: Vec::with_capacity(atom_total),
+            alternate_ids: Vec::with_capacity(atom_total),
             b_factor: Vec::with_capacity(atom_total),
             occupancy: Vec::with_capacity(atom_total),
             occupancy_present: Vec::with_capacity(atom_total),
@@ -334,6 +338,11 @@ impl TryFrom<&Structure> for ProteinIR {
                     atoms.residue_idx.push(residues.len() as u32);
                     atoms.atom_kind.push(atom.name.as_u8());
                     atoms.altloc.push(atom.altloc);
+                    atoms.alternate_ids.push(
+                        atom.altloc_id
+                            .clone()
+                            .or_else(|| atom.altloc.map(AltlocId::Byte)),
+                    );
                     atoms.b_factor.push(atom.b_factor);
                     atoms.occupancy.push(atom.occupancy);
                     atoms
