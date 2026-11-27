@@ -899,3 +899,71 @@ unsafe fn find_token_end_neon(bytes: &[u8], start: usize) -> usize {
 
     scan_scalar(bytes, i)
 }
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+
+    fn check_scanner(name: &str, scan: ScanFn) {
+        let check = |bytes: &[u8], start: usize| {
+            let expected = bytes[start..]
+                .iter()
+                .position(|byte| b" \t\r\n".contains(byte))
+                .map_or(bytes.len(), |offset| start + offset);
+            assert_eq!(scan_scalar(bytes, start), expected, "scalar at {start}");
+            // SAFETY: the caller only supplies an implementation supported by the CPU.
+            let actual = unsafe { scan(bytes, start) };
+            assert_eq!(
+                actual,
+                expected,
+                "{name}: size {}, start {start}",
+                bytes.len()
+            );
+        };
+
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191] {
+            for alignment in 0..8 {
+                let mut storage = vec![0; alignment + len];
+                let bytes = &mut storage[alignment..];
+                for (index, byte) in bytes.iter_mut().enumerate() {
+                    *byte = [b'A', b'#', 0x80, 0xff, b'_', b'\x0b', b'\x0c'][index % 7];
+                }
+                for start in [0, len / 2, len] {
+                    check(bytes, start);
+                }
+
+                for position in 0..len {
+                    let saved = bytes[position];
+                    for &delimiter in b" \t\r\n" {
+                        bytes[position] = delimiter;
+                        for start in [0, position.saturating_sub(1), position, position + 1, len] {
+                            check(bytes, start);
+                        }
+                    }
+                    bytes[position] = saved;
+                }
+            }
+        }
+        eprintln!("checked {name}");
+    }
+
+    #[test]
+    fn available_scanners_match_the_reference_at_token_boundaries() {
+        check_scanner("scalar", find_token_end_scalar);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                check_scanner("AVX2", find_token_end_avx2);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+            {
+                check_scanner("AVX-512", find_token_end_avx512);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            check_scanner("NEON", find_token_end_neon);
+        }
+    }
+}

@@ -41,8 +41,8 @@ jobs:
       - run: cargo clippy --all-targets --all-features
       - run: cargo doc --no-deps --all-features
 
-  # The readers must stay portable: no target-cpu=native anywhere, and the
-  # run-time feature detection has to be exercised on a baseline CPU too.
+  # Compile with a portable target. The tokenizer tests always exercise the
+  # scalar implementation and compare each SIMD implementation the runner supports.
   portability:
     runs-on: ubuntu-latest
     steps:
