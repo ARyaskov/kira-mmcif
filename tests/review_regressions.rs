@@ -221,3 +221,111 @@ fn invalid_binary_cif_mask_names_the_field_and_row() {
         "{error}"
     );
 }
+
+#[test]
+fn cif_entities_and_pdb_modres_identify_modified_polymer_positions() {
+    let cif = format!(
+        "{HDR}_atom_site.label_entity_id\n_atom_site.auth_seq_id\n\
+        HETATM CA ZZZ A . 1 0 0 1 42\nHETATM CA ALA B . 2 0 0 2 42\n\
+        loop_\n_entity.id\n_entity.type\n1 polymer\n2 non-polymer\n\
+        _entity_poly.entity_id 1\n_entity_poly.type 'polypeptide(L)'\n"
+    );
+    let bcif = build_bcif_blocks(vec![vec![
+        bcif_category(
+            "_atom_site",
+            2,
+            vec![
+                ("group_PDB", build_string_array_encoded(&["HETATM"; 2])),
+                ("label_atom_id", build_string_array_encoded(&["CA"; 2])),
+                ("label_comp_id", build_string_array_encoded(&["ZZZ", "ALA"])),
+                ("label_asym_id", build_string_array_encoded(&["A", "B"])),
+                ("label_seq_id", build_string_array_encoded(&["."; 2])),
+                ("label_entity_id", build_int_encoded(&[1, 2])),
+                ("auth_seq_id", build_int_encoded(&[42; 2])),
+                ("Cartn_x", build_int_encoded(&[1, 2])),
+                ("Cartn_y", build_int_encoded(&[0; 2])),
+                ("Cartn_z", build_int_encoded(&[0; 2])),
+            ],
+        ),
+        bcif_category(
+            "_entity",
+            2,
+            vec![
+                ("id", build_int_encoded(&[1, 2])),
+                (
+                    "type",
+                    build_string_array_encoded(&["polymer", "non-polymer"]),
+                ),
+            ],
+        ),
+        bcif_category(
+            "_entity_poly",
+            1,
+            vec![
+                ("entity_id", build_int_encoded(&[1])),
+                ("type", build_string_array_encoded(&["polypeptide(L)"])),
+            ],
+        ),
+    ]]);
+    for input in [cif.as_bytes(), &bcif] {
+        let parsed =
+            read_structure_from_bytes(input, &ReadOptions::strict().polymer_metadata(true))
+                .unwrap();
+        assert_eq!(parsed.structure.atom_count(), 1);
+        assert_eq!(
+            parsed.structure.models[0].chains[0].residues[0]
+                .comp_id
+                .as_str(),
+            "ZZZ"
+        );
+    }
+
+    let mut modres = [b' '; 27];
+    modres[..6].copy_from_slice(b"MODRES");
+    modres[12..15].copy_from_slice(b"ZZZ");
+    modres[16] = b'A';
+    modres[18..22].copy_from_slice(b"  42");
+    modres[24..27].copy_from_slice(b"MET");
+    let atom = pdb_atom(
+        "HETATM", 1, "CA", ' ', "ZZZ", 'A', "42", ' ', 1., 0., 0., 1., 0.,
+    );
+    let other = pdb_atom(
+        "HETATM", 2, "CA", ' ', "ZZZ", 'A', "43", ' ', 2., 0., 0., 1., 0.,
+    );
+    let pdb = format!("{}\n{atom}{other}", std::str::from_utf8(&modres).unwrap());
+    let parsed = read_pdb_from(pdb.as_bytes(), &ReadOptions::strict()).unwrap();
+    assert_eq!(parsed.structure.atom_count(), 1);
+    assert_eq!(
+        parsed.structure.models[0].chains[0].residues[0].name,
+        ResidueName::MET
+    );
+}
+
+#[test]
+fn pdb_ter_keeps_repeat_chain_ids_separate_and_preserves_order() {
+    let atom = |serial, number| {
+        pdb_atom(
+            "ATOM", serial, "CA", ' ', "ALA", 'A', number, ' ', 1., 0., 0., 1., 0.,
+        )
+    };
+    let pdb = format!(
+        "{}{}TER\n{}END\n",
+        atom(1, "42"),
+        atom(2, "6"),
+        atom(3, "42")
+    );
+    let parsed = read_pdb_from(pdb.as_bytes(), &ReadOptions::strict()).unwrap();
+    let chains = &parsed.structure.models[0].chains;
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].pdb_segment, Some(0));
+    assert_eq!(chains[1].pdb_segment, Some(1));
+    assert_eq!(
+        chains[0]
+            .residues
+            .iter()
+            .map(|residue| residue.auth_seq_id.unwrap())
+            .collect::<Vec<_>>(),
+        [42, 6]
+    );
+    assert_eq!(chains[1].residues[0].auth_seq_id, Some(42));
+}

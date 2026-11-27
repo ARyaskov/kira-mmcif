@@ -79,6 +79,7 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
             "label_atom_id" => &mut decoded.label_atom_id,
             "label_comp_id" => &mut decoded.label_comp_id,
             "label_asym_id" => &mut decoded.label_asym_id,
+            "label_entity_id" if opts.polymer_metadata => &mut decoded.label_entity_id,
             "label_seq_id" => &mut decoded.label_seq_id,
             "Cartn_x" => &mut decoded.cartn_x,
             "Cartn_y" => &mut decoded.cartn_y,
@@ -212,6 +213,15 @@ fn build(
         .as_ref()
         .map(|c| map_column(c, Ok(ChainId::EMPTY), budget, chain_from_str))
         .transpose()?;
+    let entity = decoded
+        .label_entity_id
+        .as_ref()
+        .map(|column| {
+            map_column(column, None, budget, |value| {
+                (!crate::numeric::is_null(value.as_bytes())).then(|| std::sync::Arc::from(value))
+            })
+        })
+        .transpose()?;
     let altloc = decoded
         .label_alt_id
         .as_ref()
@@ -292,7 +302,13 @@ fn build(
             (None, Some(a)) => a.get(row).as_ref().and_then(AuthorSeqId::numeric),
             (None, None) => None,
         };
-        if !accepts_atom(&opts, group, name, seq.is_some(), info.parent) {
+        if !accepts_atom(
+            &opts,
+            group,
+            name,
+            seq_id.is_some() && seq.is_some(),
+            info.parent,
+        ) {
             continue;
         }
         let auth_seq = match &auth_seq_id {
@@ -357,6 +373,8 @@ fn build(
             AtomRecord {
                 label_asym_id,
                 auth_asym_id,
+                pdb_segment: None,
+                entity_id: entity.as_ref().and_then(|column| column.get(row)),
                 comp_id: info.comp,
                 residue_name,
                 seq_id: seq,
@@ -424,6 +442,7 @@ struct AtomSiteColumns {
     label_atom_id: Option<DecodedColumn>,
     label_comp_id: Option<DecodedColumn>,
     label_asym_id: Option<DecodedColumn>,
+    label_entity_id: Option<DecodedColumn>,
     label_seq_id: Option<DecodedColumn>,
     cartn_x: Option<DecodedColumn>,
     cartn_y: Option<DecodedColumn>,

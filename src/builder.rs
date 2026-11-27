@@ -58,6 +58,8 @@ pub(crate) fn accepts_atom(
 pub(crate) struct AtomRecord {
     pub label_asym_id: ChainId,
     pub auth_asym_id: ChainId,
+    pub pdb_segment: Option<u32>,
+    pub entity_id: Option<std::sync::Arc<str>>,
     pub comp_id: CompId,
     pub residue_name: ResidueName,
     pub seq_id: Option<i32>,
@@ -95,12 +97,13 @@ enum ResiduePosition {
 enum ChainKey {
     Label(ChainId),
     Author(ChainId),
+    Pdb(ChainId, u32),
 }
 
 impl ChainKey {
     fn id(self) -> ChainId {
         match self {
-            Self::Label(id) | Self::Author(id) => id,
+            Self::Label(id) | Self::Author(id) | Self::Pdb(id, _) => id,
         }
     }
 }
@@ -208,7 +211,11 @@ impl StructureBuilder {
         let model_pos = self
             .last_model
             .expect("select the model before pushing an atom");
-        let chain_pos = self.models[model_pos].chain_pos(record.label_asym_id, record.auth_asym_id);
+        let chain_pos = self.models[model_pos].chain_pos(
+            record.label_asym_id,
+            record.auth_asym_id,
+            record.pdb_segment,
+        );
         let key = match position {
             Some(position) => {
                 self.last_anonymous = None;
@@ -326,12 +333,19 @@ impl StructureBuilder {
                         select_altloc(&mut residue.atoms, self.opts.altloc);
                     }
                 }
-                sort_residues(&mut chain.residues);
+                if !matches!(chain.key, ChainKey::Pdb(..)) {
+                    sort_residues(&mut chain.residues);
+                }
                 chains.push(Chain {
                     id: chain.key.id(),
                     label_id: match chain.key {
                         ChainKey::Label(id) => Some(id),
-                        ChainKey::Author(_) => None,
+                        ChainKey::Author(_) | ChainKey::Pdb(..) => None,
+                    },
+                    pdb_segment: if let ChainKey::Pdb(_, segment) = chain.key {
+                        Some(segment)
+                    } else {
+                        None
                     },
                     auth_id: chain.auth_id,
                     residues: chain.residues,
@@ -369,8 +383,10 @@ impl StructureBuilder {
 }
 
 impl ModelBuild {
-    fn chain_pos(&mut self, label: ChainId, author: ChainId) -> u32 {
-        let key = if label.is_empty() {
+    fn chain_pos(&mut self, label: ChainId, author: ChainId, segment: Option<u32>) -> u32 {
+        let key = if let Some(segment) = segment {
+            ChainKey::Pdb(author, segment)
+        } else if label.is_empty() {
             ChainKey::Author(author)
         } else {
             ChainKey::Label(label)
@@ -421,6 +437,7 @@ impl ChainBuild {
                     comp_id: record.comp_id,
                     seq_id: record.seq_id,
                     label_seq_id: record.seq_id.filter(|_| !record.use_author_key),
+                    entity_id: record.entity_id.clone(),
                     auth_seq_id: record.author_seq_id.as_ref().and_then(AuthorSeqId::numeric),
                     author_seq_id: record.author_seq_id.clone(),
                     ins_code: record.ins_code,

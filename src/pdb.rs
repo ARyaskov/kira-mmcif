@@ -40,6 +40,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
     let mut line_no = 0u64;
     let mut model_num = Some(1);
     let mut explicit_models = false;
+    let mut segment = 0_u32;
+    let mut modifications = std::collections::HashMap::new();
     let mut saw_coordinates = false;
     let mut saw_any = false;
 
@@ -62,7 +64,21 @@ pub(crate) fn parse_pdb<R: BufRead>(
             break;
         }
 
-        if record.len() >= 5 && record[..5].eq_ignore_ascii_case(b"MODEL") {
+        let tag = record[..record.len().min(6)].trim_ascii_end();
+        if tag.eq_ignore_ascii_case(b"MODRES") {
+            if let Some((key, parent)) = modification(record) {
+                modifications.insert(key, parent);
+            }
+            continue;
+        }
+        if tag.eq_ignore_ascii_case(b"TER") {
+            segment = segment
+                .checked_add(1)
+                .ok_or(MmCifError::ResourceLimit("PDB segments"))?;
+            continue;
+        }
+        if tag.eq_ignore_ascii_case(b"MODEL") {
+            segment = 0;
             explicit_models = true;
             model_num = field(record, (10, 14))
                 .and_then(parse_i32)
@@ -107,18 +123,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
         };
 
         let comp_bytes = trim_ascii(&record[RES_NAME.0..RES_NAME.1]);
-        let parent = standard_parent_bytes(comp_bytes);
-        let group = if het {
-            AtomGroup::Hetatm
-        } else {
-            AtomGroup::Atom
-        };
-        // Legacy PDB has no label_seq_id. Its polymer HETATM heuristic uses the component.
-        if !accepts_atom(&opts, group, name, true, parent) {
-            continue;
-        }
         let comp_id = CompId::truncating(comp_bytes);
-
         let chain_bytes = trim_ascii(&record[CHAIN_ID..CHAIN_ID + 1]);
         let chain_id = if chain_bytes.is_empty() {
             // Some writers leave chainID blank and put the chain in segID.
@@ -139,6 +144,18 @@ pub(crate) fn parse_pdb<R: BufRead>(
             Some(c) if c != b' ' && c != b'.' && c != b'?' => Some(c),
             _ => None,
         };
+        let parent = modifications
+            .get(&(chain_id, seq_id, ins_code, comp_id))
+            .copied()
+            .or_else(|| standard_parent_bytes(comp_bytes));
+        let group = if het {
+            AtomGroup::Hetatm
+        } else {
+            AtomGroup::Atom
+        };
+        if !accepts_atom(&opts, group, name, true, parent) {
+            continue;
+        }
         let altloc = match record.get(ALTLOC).copied() {
             Some(c) if c != b' ' && c != b'.' && c != b'?' => Some(c),
             _ => None,
@@ -181,6 +198,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
             AtomRecord {
                 label_asym_id: ChainId::EMPTY,
                 auth_asym_id: chain_id,
+                pdb_segment: Some(segment),
+                entity_id: None,
                 comp_id,
                 residue_name,
                 seq_id: Some(seq_id),
@@ -208,6 +227,20 @@ pub(crate) fn parse_pdb<R: BufRead>(
     }
 
     builder.finish(None)
+}
+
+type ModificationKey = (ChainId, i32, Option<u8>, CompId);
+
+fn modification(record: &[u8]) -> Option<(ModificationKey, ResidueName)> {
+    let component = CompId::from_bytes(field(record, (12, 15))?)?;
+    let chain = ChainId::from_bytes(trim_ascii(record.get(16..17)?))?;
+    let number = parse_hybrid36(record.get(18..22)?, 4)?;
+    let insertion = record
+        .get(22)
+        .copied()
+        .filter(|value| !matches!(value, b' ' | b'.' | b'?'));
+    let parent = ResidueName::from_label_comp_id_bytes(field(record, (24, 27))?);
+    (parent != ResidueName::UNK).then_some(((chain, number, insertion, component), parent))
 }
 
 #[inline]

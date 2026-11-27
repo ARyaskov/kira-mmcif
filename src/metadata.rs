@@ -303,6 +303,22 @@ impl MetadataTables {
                 chains.insert(chain, entity.as_str());
             }
         }
+        let mut coordinate_entities = BTreeMap::new();
+        for chain in structure.models.iter().flat_map(|model| &model.chains) {
+            if let Some(label) = chain.label_id
+                && let Some(entity) = chain
+                    .residues
+                    .iter()
+                    .find_map(|residue| residue.entity_id.as_deref())
+            {
+                coordinate_entities
+                    .entry(label)
+                    .or_insert_with(|| entity.to_owned());
+            }
+        }
+        for (&label, entity) in &coordinate_entities {
+            chains.entry(label).or_insert(entity.as_str());
+        }
         let mut positions = BTreeMap::<ChainId, BTreeMap<i32, PolymerPosition>>::new();
         for row in self.rows(Category::PolySeqScheme) {
             let [
@@ -368,10 +384,16 @@ impl MetadataTables {
                 let is_protein = entity.and_then(|entity| proteins.get(entity)).copied();
                 let mut chain_positions =
                     chain.label_id.and_then(|label| positions.get_mut(&label));
-                if is_protein == Some(false) {
-                    return false;
-                }
                 chain.residues.retain(|residue| {
+                    let identity = residue
+                        .entity_id
+                        .as_deref()
+                        .and_then(|id| proteins.get(id))
+                        .copied()
+                        .or(is_protein);
+                    if identity == Some(false) {
+                        return false;
+                    }
                     let position = chain_positions.as_mut().and_then(|positions| {
                         let label = residue.label_seq_id.or_else(|| {
                             let author = residue.author_seq_id.as_ref()?;
@@ -385,9 +407,9 @@ impl MetadataTables {
                         positions.get_mut(&label)
                     });
                     if residue.het && position.is_none() {
-                        let inferred_polymer = residue.seq_id.is_some()
-                            && (is_protein == Some(true)
-                                || standard_parent_bytes(residue.comp_id.as_bytes()).is_some());
+                        let inferred_polymer = identity == Some(true)
+                            || (residue.label_seq_id.is_some()
+                                && standard_parent_bytes(residue.comp_id.as_bytes()).is_some());
                         if !inferred_polymer {
                             return false;
                         }

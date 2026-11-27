@@ -276,6 +276,7 @@ enum Field {
     LabelAtomId,
     LabelCompId,
     LabelAsymId,
+    LabelEntityId,
     LabelSeqId,
     CartnX,
     CartnY,
@@ -297,6 +298,7 @@ impl Field {
             (b"_atom_site.label_atom_id", Field::LabelAtomId),
             (b"_atom_site.label_comp_id", Field::LabelCompId),
             (b"_atom_site.label_asym_id", Field::LabelAsymId),
+            (b"_atom_site.label_entity_id", Field::LabelEntityId),
             (b"_atom_site.label_seq_id", Field::LabelSeqId),
             (b"_atom_site.Cartn_x", Field::CartnX),
             (b"_atom_site.Cartn_y", Field::CartnY),
@@ -332,6 +334,7 @@ struct RowAcc {
     comp_seen: bool,
     parent: Option<ResidueName>,
     asym: ChainId,
+    entity_id: Option<std::sync::Arc<str>>,
     auth_asym: ChainId,
     seq: Option<i32>,
     seq_seen: bool,
@@ -360,6 +363,7 @@ impl Default for RowAcc {
             comp_seen: false,
             parent: None,
             asym: ChainId::EMPTY,
+            entity_id: None,
             auth_asym: ChainId::EMPTY,
             seq: None,
             seq_seen: false,
@@ -431,6 +435,11 @@ impl RowAcc {
                         line,
                         format!("invalid {column}: {}", String::from_utf8_lossy(token)),
                     );
+                }
+            }
+            Field::LabelEntityId => {
+                if opts.polymer_metadata && (value.quoted || !is_null(token)) {
+                    self.entity_id = std::str::from_utf8(token).ok().map(Into::into);
                 }
             }
             Field::LabelSeqId => {
@@ -559,7 +568,7 @@ impl RowAcc {
             builder.options(),
             self.group,
             name,
-            seq_id.is_some(),
+            self.seq.is_some(),
             self.parent,
         ) {
             return Ok(());
@@ -581,6 +590,8 @@ impl RowAcc {
             AtomRecord {
                 label_asym_id: self.asym,
                 auth_asym_id: self.auth_asym,
+                pdb_segment: None,
+                entity_id: self.entity_id.take(),
                 comp_id: self.comp,
                 residue_name,
                 seq_id,

@@ -89,6 +89,8 @@ pub struct ChainIR {
     pub auth_chain_id: ChainId,
     #[cfg_attr(feature = "serde", serde(default))]
     pub label_chain_id: Option<ChainId>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pdb_segment: Option<u32>,
     pub residue_start: u32,
     pub residue_end: u32,
 }
@@ -373,6 +375,7 @@ impl TryFrom<&Structure> for ProteinIR {
                 chain_id: chain.id,
                 auth_chain_id: chain.auth_id,
                 label_chain_id: chain.label_id,
+                pdb_segment: chain.pdb_segment,
                 residue_start,
                 residue_end: residues.len() as u32,
             });
