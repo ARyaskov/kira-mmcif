@@ -2,7 +2,7 @@
 name = "kira-mmcif"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 description = "Low-level, streaming mmCIF/BinaryCIF/PDB parser focused on protein coordinates."
 repository = "https://github.com/ARyaskov/kira-mmcif"
