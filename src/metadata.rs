@@ -130,8 +130,12 @@ impl Category {
             .position(|column| name.eq_ignore_ascii_case(column))
     }
 
+    pub(crate) fn column_count(self) -> usize {
+        self.columns().len()
+    }
+
     pub(crate) fn new_row(self) -> MetadataRow {
-        Vec::from_fn(self.columns().len(), |_| None)
+        Vec::from_fn(self.column_count(), |_| None)
     }
 }
 

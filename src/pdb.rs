@@ -9,6 +9,7 @@ use std::io::BufRead;
 
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
+use crate::limits::read_text_line;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{parse_f32, parse_hybrid36, parse_i32, trim_ascii};
 use crate::options::{ParsedStructure, ReadOptions};
@@ -43,7 +44,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
 
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
+        if read_text_line(&mut reader, &mut line, opts.limits.max_text_record_bytes)? == 0 {
             break;
         }
         line_no += 1;

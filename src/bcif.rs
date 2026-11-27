@@ -7,6 +7,7 @@
 
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
+use crate::limits::DecodeBudget;
 use crate::metadata::{Category, MetadataTables, metadata_value};
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
@@ -28,8 +29,9 @@ const MAX_MSGPACK_DEPTH: u32 = 64;
 
 pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStructure, MmCifError> {
     let opts = opts.clone();
+    let budget = DecodeBudget::new(opts.limits.max_decoded_bytes);
     let mut pos = 0usize;
-    let root = parse_msgpack(bytes, &mut pos, 0)?;
+    let root = parse_msgpack(bytes, &mut pos, 0, &budget)?;
     let data_blocks = as_array(
         get_key(&root, "dataBlocks")
             .ok_or_else(|| MmCifError::parse("BinaryCIF: missing dataBlocks"))?,
@@ -90,27 +92,30 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
             "B_iso_or_equiv" => &mut decoded.b_iso,
             _ => continue,
         };
-        *slot = Some(decode_column(column, row_count).map_err(|err| match err {
-            // Name the column: "offsets are too short" on its own is not a
-            // diagnosis anybody can act on.
-            MmCifError::Parse(inner) => MmCifError::parse(format!(
-                "BinaryCIF column `{column_name}`: {}",
-                inner.message
-            )),
-            other => other,
-        })?);
+        *slot = Some(
+            decode_column(column, row_count, &budget).map_err(|err| match err {
+                // Name the column: "offsets are too short" on its own is not a
+                // diagnosis anybody can act on.
+                MmCifError::Parse(inner) => MmCifError::parse(format!(
+                    "BinaryCIF column `{column_name}`: {}",
+                    inner.message
+                )),
+                other => other,
+            })?,
+        );
     }
 
     decoded.validate_required()?;
     let metadata = (opts.polymer_metadata || opts.modelcif_metrics)
-        .then(|| decode_metadata(categories, &opts))
+        .then(|| decode_metadata(categories, &opts, &budget))
         .transpose()?;
-    build(&decoded, row_count, opts, metadata)
+    build(&decoded, row_count, opts, metadata, &budget)
 }
 
 fn decode_metadata(
     categories: &[MpValue<'_>],
     opts: &ReadOptions,
+    budget: &DecodeBudget,
 ) -> Result<MetadataTables, MmCifError> {
     let mut tables = MetadataTables::default();
     for raw in categories {
@@ -137,7 +142,7 @@ fn decode_metadata(
                 .and_then(MpValue::as_str)
                 .and_then(|name| category.column(name.as_bytes()))
             {
-                decoded.push((index, decode_column(column, count)?));
+                decoded.push((index, decode_column(column, count, budget)?));
             }
         }
         let columns = decoded
@@ -145,14 +150,21 @@ fn decode_metadata(
             .map(|(index, data)| {
                 Ok((
                     *index,
-                    map_column(data, None, |value| metadata_value(value.as_bytes(), true))?,
+                    map_column(data, None, budget, |value| {
+                        metadata_value(value.as_bytes(), true)
+                    })?,
                 ))
             })
             .collect::<Result<Vec<_>, MmCifError>>()?;
+        budget.charge::<crate::metadata::MetadataRow>(count)?;
+        budget.charge::<Option<String>>(count.saturating_mul(category.column_count()))?;
         for row in 0..count {
             let mut values = category.new_row();
             for (index, column) in &columns {
-                values[*index] = column.get(row);
+                if let Some(value) = column.get_ref(row) {
+                    budget.charge::<u8>(value.len())?;
+                    values[*index] = Some(value.clone());
+                }
             }
             tables.push(category, values);
         }
@@ -165,6 +177,7 @@ fn build(
     row_count: usize,
     opts: ReadOptions,
     metadata: Option<MetadataTables>,
+    budget: &DecodeBudget,
 ) -> Result<ParsedStructure, MmCifError> {
     let mut builder = StructureBuilder::new(opts.clone());
 
@@ -172,7 +185,7 @@ fn build(
         .group_pdb
         .as_ref()
         .map(|c| {
-            map_column(c, AtomGroup::Atom, |value| {
+            map_column(c, AtomGroup::Atom, budget, |value| {
                 AtomGroup::from_bytes(value.as_bytes())
             })
         })
@@ -180,57 +193,67 @@ fn build(
     let atom_name = map_column(
         decoded.label_atom_id.as_ref().unwrap(),
         None,
+        budget,
         AtomName::from_label_atom_id,
     )?;
     let comp = map_column(
         decoded.label_comp_id.as_ref().unwrap(),
         CompInfo::default(),
+        budget,
         CompInfo::new,
     )?;
     let asym = decoded
         .label_asym_id
         .as_ref()
-        .map(|c| map_column(c, Ok(ChainId::EMPTY), chain_from_str))
+        .map(|c| map_column(c, Ok(ChainId::EMPTY), budget, chain_from_str))
         .transpose()?;
     let auth_asym = decoded
         .auth_asym_id
         .as_ref()
-        .map(|c| map_column(c, Ok(ChainId::EMPTY), chain_from_str))
+        .map(|c| map_column(c, Ok(ChainId::EMPTY), budget, chain_from_str))
         .transpose()?;
     let altloc = decoded
         .label_alt_id
         .as_ref()
-        .map(|c| map_column(c, None, first_char))
+        .map(|c| map_column(c, None, budget, first_char))
         .transpose()?;
     let ins_code = decoded
         .ins_code
         .as_ref()
-        .map(|c| map_column(c, None, first_char))
+        .map(|c| map_column(c, None, budget, first_char))
         .transpose()?;
 
     let seq_id = decoded
         .label_seq_id
         .as_ref()
-        .map(IntegerColumn::new)
+        .map(|column| IntegerColumn::new(column, budget))
         .transpose()?;
     let auth_seq_id = decoded
         .auth_seq_id
         .as_ref()
         .map(|c| {
-            map_column(c, None, |value| {
+            map_column(c, None, budget, |value| {
                 AuthorSeqId::from_cif_value(value.as_bytes())
             })
         })
         .transpose()?;
-    let x = to_f32(decoded.cartn_x.as_ref().unwrap())?;
-    let y = to_f32(decoded.cartn_y.as_ref().unwrap())?;
-    let z = to_f32(decoded.cartn_z.as_ref().unwrap())?;
-    let occupancy = decoded.occupancy.as_ref().map(to_f32).transpose()?;
-    let b_iso = decoded.b_iso.as_ref().map(to_f32).transpose()?;
+    let x = to_f32(decoded.cartn_x.as_ref().unwrap(), budget)?;
+    let y = to_f32(decoded.cartn_y.as_ref().unwrap(), budget)?;
+    let z = to_f32(decoded.cartn_z.as_ref().unwrap(), budget)?;
+    let occupancy = decoded
+        .occupancy
+        .as_ref()
+        .map(|column| to_f32(column, budget))
+        .transpose()?;
+    let b_iso = decoded
+        .b_iso
+        .as_ref()
+        .map(|column| to_f32(column, budget))
+        .transpose()?;
     let model_num = decoded
         .model_num
         .as_ref()
-        .map(IntegerColumn::new)
+        .map(|column| IntegerColumn::new(column, budget))
         .transpose()?;
 
     for row in 0..row_count {
@@ -437,33 +460,43 @@ struct MappedColumn<'a, T> {
     null: T,
 }
 
-impl<T: Clone> MappedColumn<'_, T> {
+impl<T> MappedColumn<'_, T> {
     #[inline]
-    fn get(&self, row: usize) -> T {
-        if let Some(mask) = self.mask
-            && matches!(mask.get(row).copied().unwrap_or(0), 1 | 2)
-        {
-            return self.null.clone();
+    fn get_ref(&self, row: usize) -> &T {
+        if self.mask.is_some_and(|mask| matches!(mask[row], 1 | 2)) {
+            return &self.null;
         }
         let index = match self.indices {
-            Some(indices) => match indices.get(row).copied() {
-                Some(i) if i >= 0 => i as usize,
-                _ => return self.null.clone(),
-            },
+            Some(indices) => indices[row] as usize,
             None => row,
         };
-        self.table
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| self.null.clone())
+        self.table.get(index).unwrap_or(&self.null)
+    }
+
+    #[inline]
+    fn get(&self, row: usize) -> T
+    where
+        T: Clone,
+    {
+        self.get_ref(row).clone()
     }
 }
 
 fn map_column<'a, T>(
     column: &'a DecodedColumn,
     null: T,
+    budget: &DecodeBudget,
     convert: impl Fn(&str) -> T,
 ) -> Result<MappedColumn<'a, T>, MmCifError> {
+    match &column.data {
+        DecodedData::Strings(strings) => {
+            budget.charge::<T>(strings.dict.len())?;
+            for value in &strings.dict {
+                budget.charge::<u8>(value.len())?;
+            }
+        }
+        _ => budget.charge::<T>(column.data.len())?,
+    }
     let (table, indices) = match &column.data {
         DecodedData::Strings(strings) => (
             strings.dict.iter().map(|s| convert(s)).collect::<Vec<_>>(),
@@ -543,9 +576,18 @@ impl FloatColumn<'_> {
     }
 }
 
-fn to_f32(column: &DecodedColumn) -> Result<FloatColumn<'_>, MmCifError> {
+fn to_f32<'a>(
+    column: &'a DecodedColumn,
+    budget: &DecodeBudget,
+) -> Result<FloatColumn<'a>, MmCifError> {
     use std::borrow::Cow;
 
+    if !matches!(column.data, DecodedData::Floats(_)) {
+        budget.charge::<f32>(column.data.len())?;
+    }
+    if let DecodedData::Strings(strings) = &column.data {
+        budget.charge::<f32>(strings.dict.len())?;
+    }
     let values = match &column.data {
         DecodedData::Floats(values) => Cow::Borrowed(values.as_slice()),
         DecodedData::Ints(values) => Cow::Owned(values.iter().map(|v| *v as f32).collect()),
@@ -596,7 +638,10 @@ struct IntegerColumn<'a> {
 }
 
 impl<'a> IntegerColumn<'a> {
-    fn new(column: &'a DecodedColumn) -> Result<Self, MmCifError> {
+    fn new(column: &'a DecodedColumn, budget: &DecodeBudget) -> Result<Self, MmCifError> {
+        if let DecodedData::Strings(strings) = &column.data {
+            budget.charge::<IntegerValue>(strings.dict.len())?;
+        }
         let dictionary = match &column.data {
             DecodedData::Strings(strings) => strings
                 .dict
@@ -653,10 +698,14 @@ fn checked_float_integer(value: f64) -> IntegerValue {
     }
 }
 
-fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, MmCifError> {
+fn decode_column(
+    column: &MpValue,
+    row_count: usize,
+    budget: &DecodeBudget,
+) -> Result<DecodedColumn, MmCifError> {
     let data = get_key(column, "data")
         .ok_or_else(|| MmCifError::parse("BinaryCIF: column missing data"))?;
-    let decoded = decode_encoded_data(data)?;
+    let decoded = decode_encoded_data(data, budget)?;
     if decoded.len() != row_count {
         return Err(MmCifError::parse(format!(
             "BinaryCIF: column length mismatch: expected {row_count}, got {}",
@@ -667,11 +716,12 @@ fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, Mm
     // Encoders write `mask: nil` for a column with nothing missing.
     let mask_raw = get_key(column, "mask").filter(|v| !matches!(v, MpValue::Nil));
     let mask = if let Some(mask_raw) = mask_raw {
-        let mask_data = decode_encoded_data(mask_raw)?;
-        let mask_ints = mask_data.into_ints()?;
+        let mask_data = decode_encoded_data(mask_raw, budget)?;
+        let mask_ints = mask_data.into_ints(budget)?;
         if mask_ints.len() != row_count {
             return Err(MmCifError::parse("BinaryCIF: mask length mismatch"));
         }
+        budget.charge::<u8>(row_count)?;
         Some(mask_ints.iter().map(|v| (*v).clamp(0, 255) as u8).collect())
     } else {
         None
@@ -683,26 +733,40 @@ fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, Mm
     })
 }
 
-fn decode_encoded_data(encoded: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_encoded_data(
+    encoded: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     let encodings = get_key(encoded, "encoding")
         .ok_or_else(|| MmCifError::parse("BinaryCIF: EncodedData.encoding missing"))?;
     let encodings = as_array(encodings, "EncodedData.encoding")?;
     let data = get_key(encoded, "data")
         .ok_or_else(|| MmCifError::parse("BinaryCIF: EncodedData.data missing"))?;
 
-    let mut decoded = decode_raw_data(data)?;
+    let mut decoded = decode_raw_data(data, budget)?;
     for encoding in encodings.iter().rev() {
-        decoded = apply_encoding(decoded, encoding)?;
+        decoded = apply_encoding(decoded, encoding, budget)?;
     }
     Ok(decoded)
 }
 
-fn decode_raw_data(data: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_raw_data(data: &MpValue, budget: &DecodeBudget) -> Result<DecodedData, MmCifError> {
     match data {
-        MpValue::Bin(v) => Ok(DecodedData::Bytes(v.to_vec())),
-        MpValue::Str(v) => Ok(DecodedData::Bytes(v.as_bytes().to_vec())),
+        MpValue::Bin(v) => {
+            budget.charge::<u8>(v.len())?;
+            Ok(DecodedData::Bytes(v.to_vec()))
+        }
+        MpValue::Str(v) => {
+            budget.charge::<u8>(v.len())?;
+            Ok(DecodedData::Bytes(v.as_bytes().to_vec()))
+        }
         MpValue::Array(items) => {
             if items.iter().all(|v| matches!(v, MpValue::Str(_))) {
+                budget.charge::<Box<str>>(items.len())?;
+                budget.charge::<i32>(items.len())?;
+                for item in items {
+                    budget.charge::<u8>(item.as_str().unwrap().len())?;
+                }
                 let dict: Vec<Box<str>> = items
                     .iter()
                     .map(|v| Box::from(v.as_str().unwrap_or_default()))
@@ -713,14 +777,17 @@ fn decode_raw_data(data: &MpValue) -> Result<DecodedData, MmCifError> {
                 .iter()
                 .all(|v| v.as_i64().is_some_and(|value| i32::try_from(value).is_ok()))
             {
+                budget.charge::<i32>(items.len())?;
                 Ok(DecodedData::Ints(
                     items.iter().map(|v| v.as_i64().unwrap() as i32).collect(),
                 ))
             } else if items.iter().all(|v| v.as_i64().is_some()) {
+                budget.charge::<i64>(items.len())?;
                 Ok(DecodedData::WideInts(
                     items.iter().map(|v| v.as_i64().unwrap()).collect(),
                 ))
             } else if items.iter().all(|v| v.as_f64().is_some()) {
+                budget.charge::<f64>(items.len())?;
                 Ok(DecodedData::Doubles(
                     items.iter().map(|v| v.as_f64().unwrap()).collect(),
                 ))
@@ -734,27 +801,35 @@ fn decode_raw_data(data: &MpValue) -> Result<DecodedData, MmCifError> {
     }
 }
 
-fn apply_encoding(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
+fn apply_encoding(
+    data: DecodedData,
+    encoding: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     let kind = get_key(encoding, "kind")
         .and_then(MpValue::as_str)
         .ok_or_else(|| MmCifError::parse("BinaryCIF: encoding.kind missing"))?;
     match kind {
-        "ByteArray" => decode_byte_array(data, encoding),
-        "FixedPoint" => decode_fixed_point(data, encoding),
-        "IntervalQuantization" => decode_interval_quantization(data, encoding),
-        "RunLength" => decode_run_length(data),
-        "Delta" => decode_delta(data, encoding),
-        "IntegerPacking" => decode_integer_packing(data, encoding),
-        "StringArray" => decode_string_array(data, encoding),
+        "ByteArray" => decode_byte_array(data, encoding, budget),
+        "FixedPoint" => decode_fixed_point(data, encoding, budget),
+        "IntervalQuantization" => decode_interval_quantization(data, encoding, budget),
+        "RunLength" => decode_run_length(data, budget),
+        "Delta" => decode_delta(data, encoding, budget),
+        "IntegerPacking" => decode_integer_packing(data, encoding, budget),
+        "StringArray" => decode_string_array(data, encoding, budget),
         other => Err(MmCifError::UnsupportedEncoding(other.to_string())),
     }
 }
 
-fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_byte_array(
+    data: DecodedData,
+    encoding: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     let ty = get_key(encoding, "type")
         .and_then(MpValue::as_i64)
         .ok_or_else(|| MmCifError::parse("ByteArray: missing type"))?;
-    let bytes = data.into_bytes()?;
+    let bytes = data.into_bytes(budget)?;
     let check = |width: usize| -> Result<(), MmCifError> {
         if bytes.len() % width == 0 {
             Ok(())
@@ -765,12 +840,28 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
             )))
         }
     };
+    let width = match ty {
+        1 | 4 => 1,
+        2 | 5 => 2,
+        3 | 6 | 32 => 4,
+        33 => 8,
+        _ => {
+            return Err(MmCifError::UnsupportedEncoding(format!(
+                "ByteArray.type={ty}"
+            )));
+        }
+    };
+    check(width)?;
+    if matches!(ty, 6 | 33) {
+        budget.charge::<u64>(bytes.len() / width)?;
+    } else {
+        budget.charge::<u32>(bytes.len() / width)?;
+    }
     match ty {
         1 => Ok(DecodedData::Ints(
             bytes.iter().map(|&b| (b as i8) as i32).collect(),
         )),
         2 => {
-            check(2)?;
             let (chunks, _) = bytes.as_chunks::<2>();
             Ok(DecodedData::Ints(
                 chunks
@@ -780,7 +871,6 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
             ))
         }
         3 => {
-            check(4)?;
             let (chunks, _) = bytes.as_chunks::<4>();
             Ok(DecodedData::Ints(
                 chunks.iter().map(|c| i32::from_le_bytes(*c)).collect(),
@@ -788,7 +878,6 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
         }
         4 => Ok(DecodedData::Ints(bytes.iter().map(|&b| b as i32).collect())),
         5 => {
-            check(2)?;
             let (chunks, _) = bytes.as_chunks::<2>();
             Ok(DecodedData::Ints(
                 chunks
@@ -798,7 +887,6 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
             ))
         }
         6 => {
-            check(4)?;
             let (chunks, _) = bytes.as_chunks::<4>();
             Ok(DecodedData::WideInts(
                 chunks
@@ -808,14 +896,12 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
             ))
         }
         32 => {
-            check(4)?;
             let (chunks, _) = bytes.as_chunks::<4>();
             Ok(DecodedData::Floats(
                 chunks.iter().map(|c| f32::from_le_bytes(*c)).collect(),
             ))
         }
         33 => {
-            check(8)?;
             let (chunks, _) = bytes.as_chunks::<8>();
             Ok(DecodedData::Doubles(
                 chunks.iter().map(|c| f64::from_le_bytes(*c)).collect(),
@@ -827,14 +913,19 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
     }
 }
 
-fn decode_fixed_point(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_fixed_point(
+    data: DecodedData,
+    encoding: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     let factor = get_key(encoding, "factor")
         .and_then(MpValue::as_f64)
         .ok_or_else(|| MmCifError::parse("FixedPoint: missing factor"))?;
     if !factor.is_finite() || factor == 0.0 {
         return Err(MmCifError::parse("FixedPoint: factor is invalid"));
     }
-    let ints = data.into_ints()?;
+    let ints = data.into_ints(budget)?;
+    budget.charge::<f32>(ints.len())?;
     let inv = 1.0 / factor;
     Ok(DecodedData::Floats(
         ints.into_iter().map(|v| (v as f64 * inv) as f32).collect(),
@@ -844,6 +935,7 @@ fn decode_fixed_point(data: DecodedData, encoding: &MpValue) -> Result<DecodedDa
 fn decode_interval_quantization(
     data: DecodedData,
     encoding: &MpValue,
+    budget: &DecodeBudget,
 ) -> Result<DecodedData, MmCifError> {
     let min = get_key(encoding, "min")
         .and_then(MpValue::as_f64)
@@ -859,10 +951,11 @@ fn decode_interval_quantization(
             "IntervalQuantization: invalid min/max/numSteps",
         ));
     }
-    let ints = data.into_ints()?;
+    let ints = data.into_ints(budget)?;
     // The interval is split into `numSteps` sample points, so consecutive
     // samples are `(max - min) / (numSteps - 1)` apart. This matches the
     // reference decoder; dividing by `numSteps` skews every value.
+    budget.charge::<f32>(ints.len())?;
     let delta = (max - min) / (steps - 1.0);
     Ok(DecodedData::Floats(
         ints.into_iter()
@@ -871,8 +964,8 @@ fn decode_interval_quantization(
     ))
 }
 
-fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
-    let ints = data.into_ints()?;
+fn decode_run_length(data: DecodedData, budget: &DecodeBudget) -> Result<DecodedData, MmCifError> {
+    let ints = data.into_ints(budget)?;
     if ints.len() % 2 != 0 {
         return Err(MmCifError::parse("RunLength: odd integer count"));
     }
@@ -892,6 +985,7 @@ fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
         }
     }
 
+    budget.charge::<i32>(total as usize)?;
     let mut out: Vec<i32> = Vec::with_capacity(total as usize);
     for pair in pairs {
         let count = pair[1] as usize;
@@ -902,11 +996,15 @@ fn decode_run_length(data: DecodedData) -> Result<DecodedData, MmCifError> {
     Ok(DecodedData::Ints(out))
 }
 
-fn decode_delta(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_delta(
+    data: DecodedData,
+    encoding: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     let origin = get_key(encoding, "origin")
         .and_then(MpValue::as_i64)
         .ok_or_else(|| MmCifError::parse("Delta: missing origin"))? as i32;
-    let mut ints = data.into_ints()?;
+    let mut ints = data.into_ints(budget)?;
     let mut acc = origin;
     for item in &mut ints {
         acc = acc.wrapping_add(*item);
@@ -918,8 +1016,9 @@ fn decode_delta(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, Mm
 fn decode_integer_packing(
     data: DecodedData,
     encoding: &MpValue,
+    budget: &DecodeBudget,
 ) -> Result<DecodedData, MmCifError> {
-    let ints = data.into_ints()?;
+    let ints = data.into_ints(budget)?;
     let byte_count = get_key(encoding, "byteCount")
         .and_then(MpValue::as_i64)
         .ok_or_else(|| MmCifError::parse("IntegerPacking: missing byteCount"))?;
@@ -941,6 +1040,7 @@ fn decode_integer_packing(
         .and_then(MpValue::as_usize)
         .unwrap_or(ints.len())
         .min(ints.len());
+    budget.charge::<i32>(hint)?;
     let mut out: Vec<i32> = Vec::with_capacity(hint);
     let mut acc: i32 = 0;
 
@@ -954,6 +1054,9 @@ fn decode_integer_packing(
             acc = acc.wrapping_add(v);
             continue;
         }
+        if out.len() >= hint {
+            budget.charge::<i32>(1)?;
+        }
         out.push(acc.wrapping_add(v));
         acc = 0;
         if out.len() > MAX_DECODED_ELEMENTS {
@@ -966,7 +1069,11 @@ fn decode_integer_packing(
     Ok(DecodedData::Ints(out))
 }
 
-fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedData, MmCifError> {
+fn decode_string_array(
+    data: DecodedData,
+    encoding: &MpValue,
+    budget: &DecodeBudget,
+) -> Result<DecodedData, MmCifError> {
     // The column payload holds the per-row dictionary indices and is decoded by
     // `dataEncoding`. `stringData` is the concatenated dictionary, carried as a
     // plain msgpack string, and `offsets` cuts it into entries.
@@ -975,9 +1082,9 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
     let data_enc = as_array(data_enc, "StringArray.dataEncoding")?;
     let mut decoded_indices = data;
     for enc in data_enc.iter().rev() {
-        decoded_indices = apply_encoding(decoded_indices, enc)?;
+        decoded_indices = apply_encoding(decoded_indices, enc, budget)?;
     }
-    let indices = decoded_indices.into_ints()?;
+    let indices = decoded_indices.into_ints(budget)?;
     if indices.len() > MAX_DECODED_ELEMENTS {
         return Err(MmCifError::ResourceLimit(
             "StringArray: indices exceed limit",
@@ -1000,11 +1107,11 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
     let offset_enc = get_key(encoding, "offsetEncoding")
         .ok_or_else(|| MmCifError::parse("StringArray: missing offsetEncoding"))?;
     let offset_enc = as_array(offset_enc, "StringArray.offsetEncoding")?;
-    let mut decoded_offsets = decode_raw_data(offsets)?;
+    let mut decoded_offsets = decode_raw_data(offsets, budget)?;
     for enc in offset_enc.iter().rev() {
-        decoded_offsets = apply_encoding(decoded_offsets, enc)?;
+        decoded_offsets = apply_encoding(decoded_offsets, enc, budget)?;
     }
-    let offsets = decoded_offsets.into_ints()?;
+    let offsets = decoded_offsets.into_ints(budget)?;
     // A single offset means an empty dictionary, which is how encoders write a
     // column whose every row is `.` or `?` (a structure with no alternate
     // locations, for instance). Only a completely absent offsets array is bad.
@@ -1019,6 +1126,7 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
 
     // The dictionary is kept as-is and rows reference it by index, so a column
     // of a million `ALA`s costs a million `i32`s rather than a million `String`s.
+    budget.charge::<Box<str>>(offsets.len() - 1)?;
     let mut dict: Vec<Box<str>> = Vec::with_capacity(offsets.len() - 1);
     for pair in offsets.windows(2) {
         let (start, end) = (pair[0], pair[1]);
@@ -1033,6 +1141,7 @@ fn decode_string_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedD
         }
         let text = std::str::from_utf8(&string_bytes[start..end])
             .map_err(|_| MmCifError::parse("StringArray: invalid UTF-8"))?;
+        budget.charge::<u8>(text.len())?;
         dict.push(Box::from(text));
     }
 
@@ -1074,26 +1183,32 @@ impl DecodedData {
         }
     }
 
-    fn into_bytes(self) -> Result<Vec<u8>, MmCifError> {
+    fn into_bytes(self, budget: &DecodeBudget) -> Result<Vec<u8>, MmCifError> {
         match self {
             Self::Bytes(v) => Ok(v),
-            Self::Ints(v) => Ok(v.into_iter().map(|x| x as u8).collect()),
+            Self::Ints(v) => {
+                budget.charge::<u8>(v.len())?;
+                Ok(v.into_iter().map(|x| x as u8).collect())
+            }
             _ => Err(MmCifError::parse(
                 "BinaryCIF: expected bytes but got another data kind",
             )),
         }
     }
 
-    fn into_ints(self) -> Result<Vec<i32>, MmCifError> {
+    fn into_ints(self, budget: &DecodeBudget) -> Result<Vec<i32>, MmCifError> {
         match self {
             Self::Ints(v) => Ok(v),
-            Self::WideInts(v) => v
-                .into_iter()
-                .map(|item| {
-                    i32::try_from(item)
-                        .map_err(|_| MmCifError::parse("BinaryCIF: integer encoding exceeds i32"))
-                })
-                .collect(),
+            Self::WideInts(v) => {
+                budget.charge::<i32>(v.len())?;
+                v.into_iter()
+                    .map(|item| {
+                        i32::try_from(item).map_err(|_| {
+                            MmCifError::parse("BinaryCIF: integer encoding exceeds i32")
+                        })
+                    })
+                    .collect()
+            }
             _ => Err(MmCifError::parse(
                 "BinaryCIF: expected integers but got another data kind",
             )),
@@ -1179,6 +1294,7 @@ fn parse_msgpack<'a>(
     bytes: &'a [u8],
     pos: &mut usize,
     depth: u32,
+    budget: &DecodeBudget,
 ) -> Result<MpValue<'a>, MmCifError> {
     if depth > MAX_MSGPACK_DEPTH {
         return Err(MmCifError::ResourceLimit(
@@ -1190,11 +1306,11 @@ fn parse_msgpack<'a>(
         0x00..=0x7f => Ok(MpValue::UInt(marker as u64)),
         0x80..=0x8f => {
             let len = (marker & 0x0f) as usize;
-            parse_map(bytes, pos, len, depth + 1)
+            parse_map(bytes, pos, len, depth + 1, budget)
         }
         0x90..=0x9f => {
             let len = (marker & 0x0f) as usize;
-            parse_array(bytes, pos, len, depth + 1)
+            parse_array(bytes, pos, len, depth + 1, budget)
         }
         0xa0..=0xbf => {
             let len = (marker & 0x1f) as usize;
@@ -1239,19 +1355,19 @@ fn parse_msgpack<'a>(
         }
         0xdc => {
             let len = read_u16(bytes, pos)? as usize;
-            parse_array(bytes, pos, len, depth + 1)
+            parse_array(bytes, pos, len, depth + 1, budget)
         }
         0xdd => {
             let len = read_u32(bytes, pos)? as usize;
-            parse_array(bytes, pos, len, depth + 1)
+            parse_array(bytes, pos, len, depth + 1, budget)
         }
         0xde => {
             let len = read_u16(bytes, pos)? as usize;
-            parse_map(bytes, pos, len, depth + 1)
+            parse_map(bytes, pos, len, depth + 1, budget)
         }
         0xdf => {
             let len = read_u32(bytes, pos)? as usize;
-            parse_map(bytes, pos, len, depth + 1)
+            parse_map(bytes, pos, len, depth + 1, budget)
         }
         0xe0..=0xff => Ok(MpValue::Int((marker as i8) as i64)),
         _ => Err(MmCifError::parse(format!(
@@ -1265,11 +1381,13 @@ fn parse_array<'a>(
     pos: &mut usize,
     len: usize,
     depth: u32,
+    budget: &DecodeBudget,
 ) -> Result<MpValue<'a>, MmCifError> {
     // Bounded preallocation: never trust the header beyond MAX_TRUSTED_LEN.
     let mut out = Vec::with_capacity(len.min(MAX_TRUSTED_LEN));
     for _ in 0..len {
-        out.push(parse_msgpack(bytes, pos, depth)?);
+        budget.charge::<MpValue<'_>>(1)?;
+        out.push(parse_msgpack(bytes, pos, depth, budget)?);
     }
     Ok(MpValue::Array(out))
 }
@@ -1279,11 +1397,13 @@ fn parse_map<'a>(
     pos: &mut usize,
     len: usize,
     depth: u32,
+    budget: &DecodeBudget,
 ) -> Result<MpValue<'a>, MmCifError> {
     let mut out = Vec::with_capacity(len.min(MAX_TRUSTED_LEN));
     for _ in 0..len {
-        let k = parse_msgpack(bytes, pos, depth)?;
-        let v = parse_msgpack(bytes, pos, depth)?;
+        budget.charge::<(MpValue<'_>, MpValue<'_>)>(1)?;
+        let k = parse_msgpack(bytes, pos, depth, budget)?;
+        let v = parse_msgpack(bytes, pos, depth, budget)?;
         out.push((k, v));
     }
     Ok(MpValue::Map(out))

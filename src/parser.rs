@@ -1,5 +1,6 @@
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
+use crate::limits::{TEXT_LIMIT, read_text_line};
 use crate::metadata::{Category, MetadataTables, metadata_value};
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
@@ -13,7 +14,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
     reader: R,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    let mut tokenizer = Tokenizer::new(reader);
+    let mut tokenizer = Tokenizer::new(reader, opts.limits.max_text_record_bytes);
     let mut builder = StructureBuilder::new(opts.clone());
     let mut metadata =
         (opts.polymer_metadata || opts.modelcif_metrics).then(MetadataTables::default);
@@ -593,6 +594,7 @@ struct Tokenizer<R: BufRead> {
     line_pos: usize,
     line_no: u64,
     scratch: Vec<u8>,
+    max_text_bytes: Option<usize>,
     pushback: Vec<u8>,
     pushback_quoted: bool,
     has_pushback: bool,
@@ -601,13 +603,14 @@ struct Tokenizer<R: BufRead> {
 }
 
 impl<R: BufRead> Tokenizer<R> {
-    fn new(reader: R) -> Self {
+    fn new(reader: R, max_text_bytes: Option<usize>) -> Self {
         Self {
             reader,
             line: Vec::with_capacity(4096),
             line_pos: 0,
             line_no: 0,
             scratch: Vec::new(),
+            max_text_bytes,
             pushback: Vec::new(),
             pushback_quoted: false,
             has_pushback: false,
@@ -651,7 +654,7 @@ impl<R: BufRead> Tokenizer<R> {
             if self.line_pos >= self.line.len() {
                 self.line.clear();
                 self.line_pos = 0;
-                let n = self.reader.read_until(b'\n', &mut self.line)?;
+                let n = read_text_line(&mut self.reader, &mut self.line, self.max_text_bytes)?;
                 if n == 0 {
                     return Ok(None);
                 }
@@ -667,7 +670,8 @@ impl<R: BufRead> Tokenizer<R> {
                     }
                     loop {
                         self.line.clear();
-                        let n2 = self.reader.read_until(b'\n', &mut self.line)?;
+                        let n2 =
+                            read_text_line(&mut self.reader, &mut self.line, self.max_text_bytes)?;
                         if n2 == 0 {
                             return Err(MmCifError::parse_at(
                                 self.line_no,
@@ -679,10 +683,16 @@ impl<R: BufRead> Tokenizer<R> {
                             self.line_pos = 1;
                             break;
                         }
-                        if !self.scratch.is_empty() {
+                        let end = trim_eol(&self.line);
+                        let newline = usize::from(!self.scratch.is_empty());
+                        if self.max_text_bytes.is_some_and(|limit| {
+                            end.saturating_add(newline) > limit.saturating_sub(self.scratch.len())
+                        }) {
+                            return Err(MmCifError::ResourceLimit(TEXT_LIMIT));
+                        }
+                        if newline != 0 {
                             self.scratch.push(b'\n');
                         }
-                        let end = trim_eol(&self.line);
                         self.scratch.extend_from_slice(&self.line[..end]);
                     }
                     return Ok(Some(Token {

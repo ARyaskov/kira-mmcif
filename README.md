@@ -245,6 +245,17 @@ expansions are capped, msgpack nesting is capped, and length headers are never
 trusted for preallocation. A hostile file gets a `ResourceLimit` error rather
 than an allocation the size of the header claims.
 
+### Resource limits
+
+`ReadOptions::limits(ReadLimits { ... })` configures three per-read limits.
+The defaults allow 1 GiB of uncompressed input, 1 GiB of cumulative logical
+BinaryCIF decode allocations, and 16 MiB for a physical text line or a
+multiline CIF value. Set a field to `None` to disable that budget. Blocks
+beyond an early stopping point do not count for plain streams. Gzip streams
+also count any bytes read while verifying trailers. The BinaryCIF budget
+counts intermediate buffers cumulatively and does not represent peak RSS or
+the size of the returned structure.
+
 ## Features
 
 | Feature | Default | Effect |

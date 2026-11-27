@@ -30,6 +30,7 @@ mod ccd_parents;
 mod error;
 mod formats;
 mod ir;
+mod limits;
 mod metadata;
 mod model;
 mod numeric;
@@ -53,4 +54,4 @@ pub use model::{
     Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,
     ResidueName, Structure,
 };
-pub use options::{AltlocSelect, AtomSet, ModelSelect, ParsedStructure, ReadOptions};
+pub use options::{AltlocSelect, AtomSet, ModelSelect, ParsedStructure, ReadLimits, ReadOptions};

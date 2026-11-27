@@ -1388,3 +1388,165 @@ fn pdb_end_stops_the_entry_without_confusing_endmdl() {
         AtomName::N
     );
 }
+
+#[test]
+fn read_limits_cover_uncompressed_input_and_text_records() {
+    use kira_mmcif::{ReadLimits, read_structure_from};
+    let cif = format!("{HDR}ATOM N ALA A 1 0 0 0\n");
+    let limits = ReadLimits {
+        max_input_bytes: Some(cif.len()),
+        ..ReadLimits::default()
+    };
+    let opts = ReadOptions::strict().limits(limits);
+    assert_eq!(
+        read_structure_from(cif.as_bytes(), &opts)
+            .unwrap()
+            .structure
+            .atom_count(),
+        1
+    );
+    let bytes = opts.limits(ReadLimits {
+        max_input_bytes: Some(cif.len() - 1),
+        ..limits
+    });
+    for result in [
+        read_structure_from(cif.as_bytes(), &bytes),
+        read_structure_from_bytes(cif.as_bytes(), &bytes),
+    ] {
+        assert!(matches!(
+            result,
+            Err(MmCifError::ResourceLimit("uncompressed input bytes"))
+        ));
+    }
+
+    let text = ReadOptions::strict().limits(ReadLimits {
+        max_text_record_bytes: Some(34),
+        ..ReadLimits::default()
+    });
+    let multiline = format!(
+        "data_test\n_entry.details\n;\n{}\n{}\n;\n{}ATOM N ALA A 1 0 0 0\n",
+        "a".repeat(32),
+        "b".repeat(32),
+        HDR.trim_prefix("data_test\n")
+    );
+    for input in [format!("{cif}#{}\n", "x".repeat(40)), multiline] {
+        assert!(matches!(
+            read_mmcif_from(input.as_bytes(), &text),
+            Err(MmCifError::ResourceLimit(
+                "text line or multiline CIF token bytes"
+            ))
+        ));
+    }
+    let pdb = pdb_atom(
+        "ATOM", 1, "CA", ' ', "ALA", 'A', "1", ' ', 1., 0., 0., 1., 0.,
+    );
+    assert!(matches!(
+        kira_mmcif::read_pdb_from(pdb.as_bytes(), &text),
+        Err(MmCifError::ResourceLimit(
+            "text line or multiline CIF token bytes"
+        ))
+    ));
+}
+
+#[test]
+fn read_limits_accumulate_binary_cif_decode_allocations() {
+    use kira_mmcif::ReadLimits;
+    let opts = ReadOptions::strict().limits(ReadLimits {
+        max_decoded_bytes: Some(16 * 1024),
+        ..ReadLimits::default()
+    });
+    assert_eq!(
+        read_bcif_from_bytes(&build_atom_site_bcif(), &opts)
+            .unwrap()
+            .structure
+            .atom_count(),
+        4
+    );
+    let count = 2048;
+    let encoded_run = |value| {
+        msg_map(vec![
+            (
+                "encoding",
+                Msg::Array(vec![
+                    msg_map(vec![("kind", Msg::Str("RunLength".into()))]),
+                    msg_map(vec![
+                        ("kind", Msg::Str("ByteArray".into())),
+                        ("type", Msg::Int(3)),
+                    ]),
+                ]),
+            ),
+            (
+                "data",
+                Msg::Bin(
+                    [value, count as i32]
+                        .into_iter()
+                        .flat_map(i32::to_le_bytes)
+                        .collect(),
+                ),
+            ),
+        ])
+    };
+    let encoded = build_bcif(
+        count,
+        vec![
+            (
+                "label_atom_id",
+                build_string_array_encoded(&vec!["N"; count]),
+            ),
+            (
+                "label_comp_id",
+                build_string_array_encoded(&vec!["ALA"; count]),
+            ),
+            (
+                "label_asym_id",
+                build_string_array_encoded(&vec!["A"; count]),
+            ),
+            ("label_seq_id", encoded_run(1)),
+            ("Cartn_x", encoded_run(1)),
+            ("Cartn_y", encoded_run(0)),
+            ("Cartn_z", encoded_run(0)),
+        ],
+    );
+    assert!(matches!(
+        read_bcif_from_bytes(&encoded, &opts),
+        Err(MmCifError::ResourceLimit(
+            "BinaryCIF cumulative decoded bytes"
+        ))
+    ));
+    assert_eq!(
+        read_bcif_from_bytes(&encoded, &ReadOptions::strict())
+            .unwrap()
+            .structure
+            .atom_count(),
+        1
+    );
+}
+
+#[cfg(feature = "gzip")]
+#[test]
+fn read_limits_include_the_gzip_tail_after_pdb_end() {
+    use kira_mmcif::ReadLimits;
+    use std::io::Write;
+    let first = pdb_atom(
+        "ATOM", 1, "N", ' ', "ALA", 'A', "1", ' ', 1., 0., 0., 1., 0.,
+    );
+    let plain = format!("{first}END\n{}", " ".repeat(8192));
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(plain.as_bytes()).unwrap();
+    let gzip = encoder.finish().unwrap();
+    let opts = ReadOptions::strict().limits(ReadLimits {
+        max_input_bytes: Some(4096),
+        ..ReadLimits::default()
+    });
+    assert!(matches!(
+        read_structure_from_bytes(&gzip, &opts),
+        Err(MmCifError::ResourceLimit("uncompressed input bytes"))
+    ));
+    assert_eq!(
+        read_structure_from_bytes(&gzip, &ReadOptions::strict())
+            .unwrap()
+            .structure
+            .atom_count(),
+        1
+    );
+}

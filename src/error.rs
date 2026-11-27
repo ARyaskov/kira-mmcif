@@ -109,6 +109,12 @@ impl std::error::Error for MmCifError {
 
 impl From<io::Error> for MmCifError {
     fn from(err: io::Error) -> Self {
+        if err
+            .get_ref()
+            .is_some_and(|error| error.is::<crate::limits::InputLimit>())
+        {
+            return Self::ResourceLimit(crate::limits::INPUT_LIMIT);
+        }
         Self::Io(err)
     }
 }

@@ -58,6 +58,27 @@ pub enum AltlocSelect {
     HighestOccupancy,
 }
 
+/// Resource limits per read. Setting a field to `None` disables that limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadLimits {
+    /// Bytes read from an uncompressed payload, including gzip trailer validation.
+    pub max_input_bytes: Option<usize>,
+    /// Cumulative logical size of BinaryCIF decoding buffers, including intermediates.
+    pub max_decoded_bytes: Option<usize>,
+    /// Maximum bytes of a physical text line or a multiline CIF value.
+    pub max_text_record_bytes: Option<usize>,
+}
+
+impl Default for ReadLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: Some(1024 * 1024 * 1024),
+            max_decoded_bytes: Some(1024 * 1024 * 1024),
+            max_text_record_bytes: Some(16 * 1024 * 1024),
+        }
+    }
+}
+
 /// Reader configuration.
 ///
 /// `#[non_exhaustive]`: construct with [`ReadOptions::default`] or
@@ -65,6 +86,8 @@ pub enum AltlocSelect {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ReadOptions {
+    /// Per-read resource limits.
+    pub limits: ReadLimits,
     /// Skip malformed rows instead of failing the whole file. Skipped rows are
     /// reported through [`ParsedStructure::warnings`]. Defaults to `true`,
     /// which is how gemmi and biotite behave.
@@ -96,6 +119,7 @@ pub struct ReadOptions {
 impl Default for ReadOptions {
     fn default() -> Self {
         Self {
+            limits: ReadLimits::default(),
             lenient: true,
             model: ModelSelect::First,
             atoms: AtomSet::Backbone,
@@ -116,6 +140,11 @@ impl ReadOptions {
             lenient: false,
             ..Self::default()
         }
+    }
+
+    pub fn limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn lenient(mut self, value: bool) -> Self {

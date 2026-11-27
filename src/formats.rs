@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::bcif;
 use crate::error::MmCifError;
+use crate::limits::{LimitedReader, check_input_size};
 use crate::model::Structure;
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::parser;
@@ -149,6 +150,7 @@ pub fn read_bytes_as(
     format: StructureFormat,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
+    check_input_size(bytes.len(), opts.limits.max_input_bytes)?;
     match format {
         StructureFormat::Mmcif => parser::parse_mmcif(bytes, opts),
         StructureFormat::Pdb => pdb::parse_pdb(bytes, opts),
@@ -161,7 +163,10 @@ pub fn read_mmcif_from<R: BufRead>(
     reader: R,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    parser::parse_mmcif(reader, opts)
+    parser::parse_mmcif(
+        LimitedReader::new(reader, opts.limits.max_input_bytes),
+        opts,
+    )
 }
 
 /// Reads legacy PDB text from any reader.
@@ -169,7 +174,10 @@ pub fn read_pdb_from<R: BufRead>(
     reader: R,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    pdb::parse_pdb(reader, opts)
+    pdb::parse_pdb(
+        LimitedReader::new(reader, opts.limits.max_input_bytes),
+        opts,
+    )
 }
 
 /// Reads BinaryCIF from an in-memory buffer.
@@ -177,6 +185,7 @@ pub fn read_bcif_from_bytes(
     bytes: &[u8],
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
+    check_input_size(bytes.len(), opts.limits.max_input_bytes)?;
     bcif::parse_bcif(bytes, opts)
 }
 
@@ -222,7 +231,11 @@ fn read_input<R: BufRead>(
     if is_gzip_magic(magic) {
         read_gzip(reader, choice, opts)
     } else {
-        read_payload(reader, choice, opts)
+        read_payload(
+            LimitedReader::new(reader, opts.limits.max_input_bytes),
+            choice,
+            opts,
+        )
     }
 }
 
@@ -233,7 +246,8 @@ fn read_gzip<R: BufRead>(
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
     let decoder = flate2::bufread::MultiGzDecoder::new(reader);
-    let mut reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, decoder);
+    let reader = BufReader::with_capacity(parser::READ_BUFFER_CAPACITY, decoder);
+    let mut reader = LimitedReader::new(reader, opts.limits.max_input_bytes);
     let parsed = read_payload(&mut reader, choice, opts)?;
     // Text parsing may stop after the selected block. Finish validating gzip trailers.
     io::copy(&mut reader, &mut io::sink())?;
