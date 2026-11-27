@@ -73,7 +73,12 @@ pub(crate) fn parse_f32(token: &[u8]) -> Option<f32> {
         return Some(value as f32);
     }
     // Exponents and other exotic spellings are rare; pay for validation there.
-    std::str::from_utf8(token).ok()?.trim().parse::<f32>().ok()
+    std::str::from_utf8(token)
+        .ok()?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// Parses a sequence-id style token.

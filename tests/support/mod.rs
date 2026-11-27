@@ -281,11 +281,15 @@ pub fn build_float_encoded(values: &[f32]) -> Msg {
 
 /// Wraps arbitrary columns into a one-block BinaryCIF file.
 pub fn build_bcif(row_count: usize, columns: Vec<(&str, Msg)>) -> Vec<u8> {
-    let columns: Vec<Msg> = columns
+    let columns = columns
         .into_iter()
         .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.to_string())), ("data", data)]))
         .collect();
 
+    build_bcif_columns(row_count, columns)
+}
+
+pub fn build_bcif_columns(row_count: usize, columns: Vec<Msg>) -> Vec<u8> {
     let root = msg_map(vec![
         ("version", Msg::Int(1)),
         ("encoder", Msg::Str("kira-mmcif tests".to_string())),

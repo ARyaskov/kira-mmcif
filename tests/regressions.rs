@@ -849,3 +849,41 @@ fn a_broken_column_names_itself() {
         other => panic!("expected a named parse error, got {other:?}"),
     }
 }
+
+#[test]
+fn coordinate_validation_distinguishes_missing_nonfinite_and_zero() {
+    let columns = vec![
+        (
+            "label_atom_id",
+            build_string_array_encoded(&["N", "CA", "C"]),
+        ),
+        ("label_comp_id", build_string_array_encoded(&["ALA"; 3])),
+        ("label_asym_id", build_string_array_encoded(&["A"; 3])),
+        ("label_seq_id", build_int_encoded(&[1; 3])),
+        ("Cartn_y", build_float_encoded(&[0.0; 3])),
+        ("Cartn_z", build_float_encoded(&[0.0; 3])),
+    ];
+    let mut columns: Vec<_> = columns
+        .into_iter()
+        .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.into())), ("data", data)]))
+        .collect();
+    columns.push(msg_map(vec![
+        ("name", Msg::Str("Cartn_x".into())),
+        ("data", build_float_encoded(&[42.0, f32::INFINITY, 0.0])),
+        ("mask", build_int_encoded(&[1, 0, 0])),
+    ]));
+    let bcif = build_bcif_columns(3, columns);
+    let cif = format!("{HDR}ATOM N ALA A 1 ? 0 0\nATOM CA ALA A 1 inf 0 0\nATOM C ALA A 1 0 0 0\n");
+
+    for bytes in [bcif.as_slice(), cif.as_bytes()] {
+        let parsed = read_structure_from_bytes(bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(parsed.structure.atom_count(), 1);
+        let atom = &parsed.structure.models[0].chains[0].residues[0].atoms[0];
+        assert_eq!((atom.name, atom.x), (AtomName::C, 0.0));
+        assert_eq!(parsed.warnings.len(), 2);
+        assert!(matches!(
+            read_structure_from_bytes(bytes, &ReadOptions::strict()),
+            Err(MmCifError::Parse(_))
+        ));
+    }
+}

@@ -175,19 +175,11 @@ fn build(
         .as_ref()
         .map(|c| to_opt_i32(c, row_count))
         .transpose()?;
-    let x = to_f32(decoded.cartn_x.as_ref().unwrap(), row_count)?;
-    let y = to_f32(decoded.cartn_y.as_ref().unwrap(), row_count)?;
-    let z = to_f32(decoded.cartn_z.as_ref().unwrap(), row_count)?;
-    let occupancy = decoded
-        .occupancy
-        .as_ref()
-        .map(|c| to_f32(c, row_count))
-        .transpose()?;
-    let b_iso = decoded
-        .b_iso
-        .as_ref()
-        .map(|c| to_f32(c, row_count))
-        .transpose()?;
+    let x = to_f32(decoded.cartn_x.as_ref().unwrap())?;
+    let y = to_f32(decoded.cartn_y.as_ref().unwrap())?;
+    let z = to_f32(decoded.cartn_z.as_ref().unwrap())?;
+    let occupancy = decoded.occupancy.as_ref().map(to_f32).transpose()?;
+    let b_iso = decoded.b_iso.as_ref().map(to_f32).transpose()?;
     let model_num = decoded
         .model_num
         .as_ref()
@@ -250,6 +242,20 @@ fn build(
             info.exact
         };
 
+        let [Some(x), Some(y), Some(z)] = [x.get(row), y.get(row), z.get(row)] else {
+            let message = || {
+                format!(
+                    "BinaryCIF atom_site row {}: missing or invalid coordinate",
+                    row + 1
+                )
+            };
+            if !opts.lenient {
+                return Err(MmCifError::parse(message()));
+            }
+            builder.warn(None, message());
+            continue;
+        };
+
         builder.push(AtomRecord {
             model_num: model,
             asym_id,
@@ -262,11 +268,11 @@ fn build(
             het,
             name,
             altloc: altloc.as_ref().and_then(|c| c.get(row)),
-            x: x[row],
-            y: y[row],
-            z: z[row],
-            occupancy: occupancy.as_ref().map(|c| c[row]).unwrap_or(1.0),
-            b_factor: b_iso.as_ref().map(|c| c[row]).unwrap_or(0.0),
+            x,
+            y,
+            z,
+            occupancy: occupancy.as_ref().and_then(|c| c.get(row)).unwrap_or(1.0),
+            b_factor: b_iso.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0),
         });
     }
 
@@ -466,27 +472,41 @@ fn format_i32(value: i32, buf: &mut [u8; 16]) -> &str {
     unsafe { std::str::from_utf8_unchecked(&buf[..len]) }
 }
 
-fn to_f32(column: &DecodedColumn, row_count: usize) -> Result<Vec<f32>, MmCifError> {
-    let mut out = match &column.data {
-        DecodedData::Floats(values) => values.clone(),
-        DecodedData::Ints(values) => values.iter().map(|v| *v as f32).collect(),
+/// View numeric data without copying already decoded floating-point columns.
+struct FloatColumn<'a> {
+    values: std::borrow::Cow<'a, [f32]>,
+    mask: Option<&'a [u8]>,
+}
+
+impl FloatColumn<'_> {
+    fn get(&self, row: usize) -> Option<f32> {
+        if self.mask.is_some_and(|mask| matches!(mask[row], 1 | 2)) {
+            return None;
+        }
+        let value = self.values[row];
+        value.is_finite().then_some(value)
+    }
+}
+
+fn to_f32(column: &DecodedColumn) -> Result<FloatColumn<'_>, MmCifError> {
+    use std::borrow::Cow;
+
+    let values = match &column.data {
+        DecodedData::Floats(values) => Cow::Borrowed(values.as_slice()),
+        DecodedData::Ints(values) => Cow::Owned(values.iter().map(|v| *v as f32).collect()),
         DecodedData::Strings(strings) => {
             let table: Vec<f32> = strings
                 .dict
                 .iter()
-                .map(|s| parse_f32_bytes(s.as_bytes()).unwrap_or(0.0))
+                .map(|s| parse_f32_bytes(s.as_bytes()).unwrap_or(f32::NAN))
                 .collect();
-            strings
-                .indices
-                .iter()
-                .map(|&i| {
-                    if i < 0 {
-                        0.0
-                    } else {
-                        table.get(i as usize).copied().unwrap_or(0.0)
-                    }
-                })
-                .collect()
+            Cow::Owned(
+                strings
+                    .indices
+                    .iter()
+                    .map(|&i| table.get(i as usize).copied().unwrap_or(f32::NAN))
+                    .collect(),
+            )
         }
         DecodedData::Bytes(_) => {
             return Err(MmCifError::parse(
@@ -494,15 +514,10 @@ fn to_f32(column: &DecodedColumn, row_count: usize) -> Result<Vec<f32>, MmCifErr
             ));
         }
     };
-    out.resize(row_count, 0.0);
-    if let Some(mask) = &column.mask {
-        for (row, value) in out.iter_mut().enumerate() {
-            if matches!(mask.get(row).copied().unwrap_or(0), 1 | 2) {
-                *value = 0.0;
-            }
-        }
-    }
-    Ok(out)
+    Ok(FloatColumn {
+        values,
+        mask: column.mask.as_deref(),
+    })
 }
 
 fn to_opt_i32(column: &DecodedColumn, row_count: usize) -> Result<Vec<Option<i32>>, MmCifError> {
