@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{AuthorSeqId, ChainId, CompId, Structure};
+use crate::numeric::parse_f32;
+use crate::options::ReadOptions;
 use crate::residues::standard_parent_bytes;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +28,21 @@ pub struct PolymerPosition {
     pub observed_in_models: Vec<i32>,
 }
 
+/// A per-residue value from ModelCIF `_ma_qa_metric_local`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ModelCifLocalMetric {
+    pub model_num: i32,
+    pub chain_id: ChainId,
+    pub label_seq_id: i32,
+    pub comp_id: Option<CompId>,
+    pub metric_id: String,
+    pub name: Option<String>,
+    /// The declared `_ma_qa_metric.type`, e.g. `pLDDT`.
+    pub kind: Option<String>,
+    pub value: f32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
     Entity,
@@ -33,15 +50,19 @@ pub(crate) enum Category {
     EntityPolySeq,
     StructAsym,
     PolySeqScheme,
+    QaMetric,
+    QaMetricLocal,
 }
 
 impl Category {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Entity,
         Self::EntityPoly,
         Self::EntityPolySeq,
         Self::StructAsym,
         Self::PolySeqScheme,
+        Self::QaMetric,
+        Self::QaMetricLocal,
     ];
 
     pub(crate) fn find(name: &[u8]) -> Option<Self> {
@@ -49,6 +70,13 @@ impl Category {
         Self::ALL
             .into_iter()
             .find(|category| name.eq_ignore_ascii_case(category.name()))
+    }
+
+    pub(crate) fn enabled(self, options: &ReadOptions) -> bool {
+        match self {
+            Self::QaMetric | Self::QaMetricLocal => options.modelcif_metrics,
+            _ => options.polymer_metadata,
+        }
     }
 
     pub(crate) fn from_tag(tag: &[u8]) -> Option<(Self, &[u8])> {
@@ -63,6 +91,8 @@ impl Category {
             Self::EntityPolySeq => b"entity_poly_seq",
             Self::StructAsym => b"struct_asym",
             Self::PolySeqScheme => b"pdbx_poly_seq_scheme",
+            Self::QaMetric => b"ma_qa_metric",
+            Self::QaMetricLocal => b"ma_qa_metric_local",
         }
     }
 
@@ -72,6 +102,15 @@ impl Category {
             Self::EntityPoly => &[b"entity_id", b"type"],
             Self::EntityPolySeq => &[b"entity_id", b"num", b"mon_id"],
             Self::StructAsym => &[b"id", b"entity_id"],
+            Self::QaMetric => &[b"id", b"name", b"type"],
+            Self::QaMetricLocal => &[
+                b"model_id",
+                b"label_asym_id",
+                b"label_seq_id",
+                b"label_comp_id",
+                b"metric_id",
+                b"metric_value",
+            ],
             Self::PolySeqScheme => &[
                 b"asym_id",
                 b"entity_id",
@@ -119,8 +158,15 @@ impl MetadataTables {
         self.0[category as usize].rows.push(row);
     }
 
-    pub(crate) fn capture_pair(&mut self, tag: &[u8], value: &[u8], quoted: bool) {
+    pub(crate) fn capture_pair(
+        &mut self,
+        opts: &ReadOptions,
+        tag: &[u8],
+        value: &[u8],
+        quoted: bool,
+    ) {
         if let Some((category, column)) = Category::from_tag(tag)
+            && category.enabled(opts)
             && let Some(index) = category.column(column)
         {
             let row = &mut self.0[category as usize].single_row;
@@ -139,6 +185,57 @@ impl MetadataTables {
             .chain(Some(&table.single_row).filter(|row| !row.is_empty()))
     }
 
+    pub(crate) fn modelcif_metrics(&self, structure: &Structure) -> Vec<ModelCifLocalMetric> {
+        let definitions: HashMap<_, _> = self
+            .rows(Category::QaMetric)
+            .filter_map(|row| {
+                let [Some(id), name, kind] = row.as_slice() else {
+                    return None;
+                };
+                Some((id.as_str(), (name, kind)))
+            })
+            .collect();
+        let models: std::collections::HashSet<_> =
+            structure.models.iter().map(|model| model.num).collect();
+
+        self.rows(Category::QaMetricLocal)
+            .filter_map(|row| {
+                let [
+                    Some(model),
+                    Some(chain),
+                    Some(seq),
+                    component,
+                    Some(id),
+                    Some(value),
+                ] = row.as_slice()
+                else {
+                    return None;
+                };
+                let model_num = model.parse().ok()?;
+                if !models.contains(&model_num) {
+                    return None;
+                }
+                let (name, kind) = definitions
+                    .get(id.as_str())
+                    .map_or((None, None), |(name, kind)| {
+                        ((*name).clone(), (*kind).clone())
+                    });
+                Some(ModelCifLocalMetric {
+                    model_num,
+                    chain_id: ChainId::from_label_asym_id(chain)?,
+                    label_seq_id: seq.parse().ok()?,
+                    comp_id: component
+                        .as_ref()
+                        .and_then(|value| CompId::from_bytes(value.as_bytes())),
+                    metric_id: id.clone(),
+                    name,
+                    kind,
+                    value: parse_f32(value.as_bytes())?,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn apply_polymer_metadata(&self, structure: &mut Structure) -> Vec<PolymerChain> {
         let mut proteins = HashMap::new();
         for row in self.rows(Category::Entity) {
@@ -150,7 +247,11 @@ impl MetadataTables {
         }
         for row in self.rows(Category::EntityPoly) {
             if let [Some(entity), Some(kind)] = row.as_slice() {
-                proteins.insert(entity.as_str(), kind.starts_with("polypeptide("));
+                proteins.insert(
+                    entity.as_str(),
+                    kind.get(..12)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("polypeptide(")),
+                );
             }
         }
 
@@ -216,7 +317,7 @@ impl MetadataTables {
             position.author_seq_id = author
                 .as_ref()
                 .or(pdb.as_ref())
-                .and_then(|value| AuthorSeqId::from_bytes(value.as_bytes()));
+                .and_then(|value| AuthorSeqId::from_cif_value(value.as_bytes()));
             position.ins_code = insertion
                 .as_ref()
                 .and_then(|value| value.as_bytes().first().copied());

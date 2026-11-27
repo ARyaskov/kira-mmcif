@@ -102,19 +102,22 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
     }
 
     decoded.validate_required()?;
-    let metadata = opts
-        .polymer_metadata
-        .then(|| decode_metadata(categories))
+    let metadata = (opts.polymer_metadata || opts.modelcif_metrics)
+        .then(|| decode_metadata(categories, &opts))
         .transpose()?;
     build(&decoded, row_count, opts, metadata)
 }
 
-fn decode_metadata(categories: &[MpValue<'_>]) -> Result<MetadataTables, MmCifError> {
+fn decode_metadata(
+    categories: &[MpValue<'_>],
+    opts: &ReadOptions,
+) -> Result<MetadataTables, MmCifError> {
     let mut tables = MetadataTables::default();
     for raw in categories {
         let Some(category) = get_key(raw, "name")
             .and_then(MpValue::as_str)
             .and_then(|name| Category::find(name.as_bytes()))
+            .filter(|category| category.enabled(opts))
         else {
             continue;
         };
@@ -142,7 +145,7 @@ fn decode_metadata(categories: &[MpValue<'_>]) -> Result<MetadataTables, MmCifEr
             .map(|(index, data)| {
                 Ok((
                     *index,
-                    map_column(data, None, |value| metadata_value(value.as_bytes(), false))?,
+                    map_column(data, None, |value| metadata_value(value.as_bytes(), true))?,
                 ))
             })
             .collect::<Result<Vec<_>, MmCifError>>()?;
@@ -213,7 +216,11 @@ fn build(
     let auth_seq_id = decoded
         .auth_seq_id
         .as_ref()
-        .map(|c| map_column(c, None, |value| AuthorSeqId::from_bytes(value.as_bytes())))
+        .map(|c| {
+            map_column(c, None, |value| {
+                AuthorSeqId::from_cif_value(value.as_bytes())
+            })
+        })
         .transpose()?;
     let x = to_f32(decoded.cartn_x.as_ref().unwrap())?;
     let y = to_f32(decoded.cartn_y.as_ref().unwrap())?;
@@ -297,8 +304,8 @@ fn build(
             x,
             y,
             z,
-            occupancy: occupancy.as_ref().and_then(|c| c.get(row)).unwrap_or(1.0),
-            b_factor: b_iso.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0),
+            occupancy: occupancy.as_ref().and_then(|c| c.get(row)),
+            b_factor: b_iso.as_ref().and_then(|c| c.get(row)),
         });
     }
 

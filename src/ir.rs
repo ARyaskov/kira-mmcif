@@ -1,3 +1,4 @@
+use crate::error::MmCifError;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, Structure};
 
 /// Flat, cache-friendly view of a single model. This is the stable contract for
@@ -5,6 +6,9 @@ use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, Structure};
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ProteinIR {
+    /// Input model serial, absent on legacy serialized values.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub model_number: Option<i32>,
     pub atoms: AtomSoA,
     pub residues: Vec<ResidueIR>,
     pub chains: Vec<ChainIR>,
@@ -22,9 +26,15 @@ pub struct AtomSoA {
     /// Selected alternate location for each atom. Old serialized records omit it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub altloc: Vec<Option<u8>>,
-    /// `B_iso_or_equiv`, which is where predictors write pLDDT.
+    /// Raw `B_iso_or_equiv` or PDB B-factor field.
     pub b_factor: Vec<f32>,
     pub occupancy: Vec<f32>,
+    /// Whether the input explicitly supplied the corresponding occupancy.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub occupancy_present: Vec<bool>,
+    /// Whether the input explicitly supplied the corresponding raw B-factor.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub b_factor_present: Vec<bool>,
 }
 
 impl AtomSoA {
@@ -82,6 +92,113 @@ impl ChainIR {
 }
 
 impl ProteinIR {
+    /// Check column lengths, finite numbers, and index/range consistency.
+    ///
+    /// Optional columns may be empty for IR records serialized by older releases.
+    pub fn validate(&self) -> Result<(), MmCifError> {
+        let atom_count = self.atoms.len();
+        let atoms = &self.atoms;
+        let required = [
+            atoms.y.len(),
+            atoms.z.len(),
+            atoms.residue_idx.len(),
+            atoms.atom_kind.len(),
+            atoms.b_factor.len(),
+            atoms.occupancy.len(),
+        ];
+        let optional = [
+            atoms.altloc.len(),
+            atoms.occupancy_present.len(),
+            atoms.b_factor_present.len(),
+        ];
+        if required.into_iter().any(|count| count != atom_count)
+            || optional
+                .into_iter()
+                .any(|count| count != 0 && count != atom_count)
+        {
+            return Err(MmCifError::InvalidProteinIr("atom column lengths differ"));
+        }
+        if [
+            &atoms.x,
+            &atoms.y,
+            &atoms.z,
+            &atoms.occupancy,
+            &atoms.b_factor,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+        {
+            return Err(MmCifError::InvalidProteinIr(
+                "atom columns contain a nonfinite value",
+            ));
+        }
+        if atoms
+            .atom_kind
+            .iter()
+            .any(|kind| *kind > AtomName::OXT.as_u8())
+        {
+            return Err(MmCifError::InvalidProteinIr("unknown atom kind"));
+        }
+
+        let mut atom_start = 0;
+        for (index, residue) in self.residues.iter().enumerate() {
+            let start = residue.atom_offset as usize;
+            let end = start
+                .checked_add(residue.atom_count as usize)
+                .filter(|&end| start == atom_start && end <= atom_count)
+                .ok_or(MmCifError::InvalidProteinIr("invalid residue atom range"))?;
+            if atoms.residue_idx[start..end]
+                .iter()
+                .any(|&owner| owner as usize != index)
+            {
+                return Err(MmCifError::InvalidProteinIr(
+                    "atom points to the wrong residue",
+                ));
+            }
+            atom_start = end;
+        }
+        if atom_start != atom_count {
+            return Err(MmCifError::InvalidProteinIr(
+                "residue ranges do not cover all atoms",
+            ));
+        }
+
+        let mut residue_start = 0;
+        for chain in &self.chains {
+            let start = chain.residue_start as usize;
+            let end = chain.residue_end as usize;
+            if start != residue_start || end < start || end > self.residues.len() {
+                return Err(MmCifError::InvalidProteinIr("invalid chain residue range"));
+            }
+            if self.residues[start..end]
+                .iter()
+                .any(|residue| residue.chain_id != chain.chain_id)
+            {
+                return Err(MmCifError::InvalidProteinIr(
+                    "residue belongs to the wrong chain",
+                ));
+            }
+            residue_start = end;
+        }
+        if residue_start != self.residues.len() {
+            return Err(MmCifError::InvalidProteinIr(
+                "chain ranges do not cover all residues",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A validated version-1 envelope for consumers such as the NumPy adapter.
+    #[cfg(feature = "serde")]
+    pub fn exchange(&self) -> Result<ProteinIrExchange<'_>, MmCifError> {
+        self.validate()?;
+        Ok(ProteinIrExchange {
+            schema_version: 1,
+            protein_ir: self,
+        })
+    }
+
     /// One-letter sequence of a chain, `X` for unknown residues.
     pub fn chain_sequence(&self, chain: &ChainIR) -> String {
         (chain.residue_start..chain.residue_end)
@@ -89,6 +206,14 @@ impl ProteinIR {
             .map(|r| crate::ResidueName::from_index(r.residue_name).one_letter() as char)
             .collect()
     }
+}
+
+/// Versioned serialization envelope for a checked single-model `ProteinIR`.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+pub struct ProteinIrExchange<'a> {
+    schema_version: u32,
+    protein_ir: &'a ProteinIR,
 }
 
 impl TryFrom<&Structure> for ProteinIR {
@@ -103,6 +228,9 @@ impl TryFrom<&Structure> for ProteinIR {
         let model = &structure.models[0];
         let atom_total = structure.atom_count();
         let residue_total = structure.residue_count();
+        if u32::try_from(atom_total).is_err() || u32::try_from(residue_total).is_err() {
+            return Err(MmCifError::ResourceLimit("ProteinIR index range"));
+        }
 
         let mut atoms = AtomSoA {
             x: Vec::with_capacity(atom_total),
@@ -113,6 +241,8 @@ impl TryFrom<&Structure> for ProteinIR {
             altloc: Vec::with_capacity(atom_total),
             b_factor: Vec::with_capacity(atom_total),
             occupancy: Vec::with_capacity(atom_total),
+            occupancy_present: Vec::with_capacity(atom_total),
+            b_factor_present: Vec::with_capacity(atom_total),
         };
         let mut residues = Vec::with_capacity(residue_total);
         let mut chains = Vec::with_capacity(model.chains.len());
@@ -136,6 +266,10 @@ impl TryFrom<&Structure> for ProteinIR {
                     atoms.altloc.push(atom.altloc);
                     atoms.b_factor.push(atom.b_factor);
                     atoms.occupancy.push(atom.occupancy);
+                    atoms
+                        .occupancy_present
+                        .push(atom.occupancy_value().is_some());
+                    atoms.b_factor_present.push(atom.b_factor_value().is_some());
 
                     match atom.name {
                         AtomName::N => has_n = true,
@@ -174,6 +308,7 @@ impl TryFrom<&Structure> for ProteinIR {
         }
 
         Ok(Self {
+            model_number: Some(model.num),
             atoms,
             residues,
             chains,

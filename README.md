@@ -9,8 +9,7 @@ Scope (by design):
 - Reads mmCIF (STAR/CIF), BinaryCIF and PDB (`.pdb`, `.ent`), gzipped or not.
 - Extracts coordinates from `_atom_site` and optionally reads declared protein sequences.
 - Keeps backbone atoms; `CB` and `OXT` are available on request.
-- Ignores symmetry, assemblies, validation, secondary structure and other
-  metadata.
+- Ignores symmetry operators, assembly generation, geometry validation and secondary structure.
 
 ## Installation
 
@@ -100,7 +99,8 @@ pub struct Atom {
     pub y: f32,
     pub z: f32,
     pub occupancy: f32,
-    pub b_factor: f32,   // where AlphaFold, ESMFold and Boltz write pLDDT
+    pub b_factor: f32,   // raw B_iso_or_equiv or the PDB B-factor field
+    pub value_presence: AtomValuePresence,
 }
 ```
 
@@ -119,6 +119,7 @@ The flat, cache-friendly contract for downstream pipelines.
 
 ```rust
 pub struct ProteinIR {
+    pub model_number: Option<i32>,
     pub atoms: AtomSoA,
     pub residues: Vec<ResidueIR>,
     pub chains: Vec<ChainIR>,
@@ -133,6 +134,8 @@ pub struct AtomSoA {
     pub altloc: Vec<Option<u8>>,
     pub b_factor: Vec<f32>,
     pub occupancy: Vec<f32>,
+    pub occupancy_present: Vec<bool>,
+    pub b_factor_present: Vec<bool>,
 }
 ```
 
@@ -153,6 +156,29 @@ Legacy PDB inputs have no such mapping and return an empty metadata list.
 Modified peptide parents come from a fixed [wwPDB CCD snapshot](src/ccd_parents.rs).
 Run `python3 scripts/update_ccd_parents.py components.cif.gz src/ccd_parents.rs` to
 regenerate the compact parent lookup and record the source checksum.
+
+## Python and ModelCIF
+
+With the `serde` feature, `ProteinIR::exchange()` validates column lengths,
+numeric values, atom ownership and contiguous ranges before producing a
+versioned serialization envelope. The included NumPy adapter consumes version 1.
+
+```sh
+cargo run --quiet --features serde --example protein_ir_json -- input.cif > structure.json
+PYTHONPATH=python python3 -c 'from kira_mmcif_numpy import load; print(load("structure.json").coordinates.shape)'
+```
+
+The adapter requires Python 3.10 or later and NumPy. Coordinates are an
+`(n_atoms, 3)` float32 array. Atom-to-residue indices point into keys with
+label and author numbering. Boolean masks describe backbone atom availability
+and missing occupancy or B-factor values.
+
+Enable `ReadOptions::modelcif_metrics(true)` to read
+`ParsedStructure::modelcif_local_metrics` from `_ma_qa_metric_local` in
+mmCIF and BinaryCIF. Metrics carry their model serial, label residue key and
+declared name/type from `_ma_qa_metric`. The raw B-factor remains separate.
+`Atom::b_factor_value()` and `Atom::occupancy_value()` distinguish a reported
+numeric value from missing input, including when the reported value is zero.
 
 ## Reading rules
 
@@ -202,6 +228,7 @@ pub enum MmCifError {          // #[non_exhaustive]: match with a `_` arm
     MissingField(&'static str),
     InvalidChainId(String),
     InvalidModelCount(usize),
+    InvalidProteinIr(&'static str),
     ModelNotFound(i32),
     UnsupportedFormat(String),
     UnsupportedEncoding(String),

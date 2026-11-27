@@ -11,7 +11,8 @@ use smallvec::SmallVec;
 use crate::error::{MmCifError, Warning};
 use crate::metadata::MetadataTables;
 use crate::model::{
-    Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
+    Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,
+    ResidueName, Structure,
 };
 use crate::options::{AltlocSelect, ModelSelect, ParsedStructure, ReadOptions};
 
@@ -69,8 +70,8 @@ pub(crate) struct AtomRecord {
     pub x: f32,
     pub y: f32,
     pub z: f32,
-    pub occupancy: f32,
-    pub b_factor: f32,
+    pub occupancy: Option<f32>,
+    pub b_factor: Option<f32>,
 }
 
 /// Residue identity. Two rows belong to the same residue when every component
@@ -204,8 +205,12 @@ impl StructureBuilder {
             x: record.x,
             y: record.y,
             z: record.z,
-            occupancy: record.occupancy,
-            b_factor: record.b_factor,
+            occupancy: record.occupancy.unwrap_or(1.0),
+            b_factor: record.b_factor.unwrap_or(0.0),
+            value_presence: AtomValuePresence::new(
+                record.occupancy.is_some(),
+                record.b_factor.is_some(),
+            ),
         });
     }
 
@@ -273,7 +278,14 @@ impl StructureBuilder {
         }
         let mut structure = Structure { models };
         let polymer_chains = metadata
+            .as_ref()
+            .filter(|_| self.opts.polymer_metadata)
             .map(|tables| tables.apply_polymer_metadata(&mut structure))
+            .unwrap_or_default();
+        let modelcif_local_metrics = metadata
+            .as_ref()
+            .filter(|_| self.opts.modelcif_metrics)
+            .map(|tables| tables.modelcif_metrics(&structure))
             .unwrap_or_default();
         if structure.models.iter().all(|model| model.chains.is_empty()) {
             self.warnings.push(Warning {
@@ -285,6 +297,7 @@ impl StructureBuilder {
             structure,
             warnings: self.warnings,
             polymer_chains,
+            modelcif_local_metrics,
         })
     }
 }

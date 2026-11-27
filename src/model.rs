@@ -83,8 +83,8 @@ pub enum AuthorSeqId {
 }
 
 impl AuthorSeqId {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.is_empty() || crate::numeric::is_null(bytes) {
+    pub(crate) fn from_cif_value(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
             return None;
         }
         let text = std::str::from_utf8(bytes).ok()?;
@@ -102,7 +102,7 @@ impl AuthorSeqId {
     pub fn numeric(&self) -> Option<i32> {
         match self {
             Self::Number(value) => Some(*value),
-            Self::Text(value) => value.parse().ok(),
+            Self::Text(value) => crate::numeric::parse_i32(value.as_bytes()),
         }
     }
 }
@@ -140,9 +140,41 @@ pub struct Atom {
     pub z: f32,
     /// `occupancy`. `1.0` when absent.
     pub occupancy: f32,
-    /// `B_iso_or_equiv`. This is where AlphaFold, ESMFold and Boltz write
-    /// pLDDT. `0.0` when absent.
+    /// Raw `B_iso_or_equiv` or PDB B-factor field. Some predictors repurpose it.
+    /// `0.0` when absent.
     pub b_factor: f32,
+    /// Presence of optional coordinate-file fields.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub value_presence: AtomValuePresence,
+}
+
+impl Atom {
+    /// Occupancy when the source provides a finite value.
+    pub fn occupancy_value(&self) -> Option<f32> {
+        (self.value_presence.0 & AtomValuePresence::OCCUPANCY != 0).then_some(self.occupancy)
+    }
+
+    /// Raw B-factor field when present, including zero.
+    pub fn b_factor_value(&self) -> Option<f32> {
+        (self.value_presence.0 & AtomValuePresence::B_FACTOR != 0).then_some(self.b_factor)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct AtomValuePresence(u8);
+
+impl AtomValuePresence {
+    const OCCUPANCY: u8 = 1;
+    const B_FACTOR: u8 = 2;
+
+    pub fn new(occupancy: bool, b_factor: bool) -> Self {
+        Self((u8::from(occupancy) * Self::OCCUPANCY) | (u8::from(b_factor) * Self::B_FACTOR))
+    }
 }
 
 /// Chain identifier.

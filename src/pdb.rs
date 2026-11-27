@@ -132,8 +132,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
             continue;
         };
 
-        let occupancy = field(record, OCCUPANCY).and_then(parse_f32).unwrap_or(1.0);
-        let b_factor = field(record, B_FACTOR).and_then(parse_f32).unwrap_or(0.0);
+        let occupancy = field(record, OCCUPANCY).and_then(parse_f32);
+        let b_factor = field(record, B_FACTOR).and_then(parse_f32);
 
         let residue_name = if opts.map_modified_residues {
             parent.unwrap_or(ResidueName::UNK)

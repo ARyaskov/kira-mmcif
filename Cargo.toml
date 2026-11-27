@@ -31,3 +31,7 @@ serde = ["dep:serde", "smallvec/serde"]
 # ignored when the crate is built as a dependency, and `panic = "abort"` would
 # break `catch_unwind` for anyone who did pick them up. Set profiles in the
 # binary crate that consumes this one.
+
+[[example]]
+name = "protein_ir_json"
+required-features = ["serde"]

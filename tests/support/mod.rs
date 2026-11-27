@@ -281,34 +281,49 @@ pub fn build_float_encoded(values: &[f32]) -> Msg {
 
 /// Wraps arbitrary columns into a one-block BinaryCIF file.
 pub fn build_bcif(row_count: usize, columns: Vec<(&str, Msg)>) -> Vec<u8> {
+    build_bcif_blocks(vec![vec![bcif_category("atom_site", row_count, columns)]])
+}
+
+pub fn bcif_category(name: &str, row_count: usize, columns: Vec<(&str, Msg)>) -> Msg {
     let columns = columns
         .into_iter()
-        .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.to_string())), ("data", data)]))
+        .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.into())), ("data", data)]))
         .collect();
+    raw_bcif_category(name, row_count, columns)
+}
 
-    build_bcif_columns(row_count, columns)
+fn raw_bcif_category(name: &str, row_count: usize, columns: Vec<Msg>) -> Msg {
+    msg_map(vec![
+        ("name", Msg::Str(name.into())),
+        ("rowCount", Msg::Int(row_count as i64)),
+        ("columns", Msg::Array(columns)),
+    ])
 }
 
 pub fn build_bcif_columns(row_count: usize, columns: Vec<Msg>) -> Vec<u8> {
+    build_bcif_blocks(vec![vec![raw_bcif_category(
+        "atom_site",
+        row_count,
+        columns,
+    )]])
+}
+
+pub fn build_bcif_blocks(blocks: Vec<Vec<Msg>>) -> Vec<u8> {
+    let data_blocks = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, categories)| {
+            msg_map(vec![
+                ("header", Msg::Str(format!("test{index}"))),
+                ("categories", Msg::Array(categories)),
+            ])
+        })
+        .collect();
     let root = msg_map(vec![
         ("version", Msg::Int(1)),
-        ("encoder", Msg::Str("kira-mmcif tests".to_string())),
-        (
-            "dataBlocks",
-            Msg::Array(vec![msg_map(vec![
-                ("header", Msg::Str("test".to_string())),
-                (
-                    "categories",
-                    Msg::Array(vec![msg_map(vec![
-                        ("name", Msg::Str("atom_site".to_string())),
-                        ("rowCount", Msg::Int(row_count as i64)),
-                        ("columns", Msg::Array(columns)),
-                    ])]),
-                ),
-            ])]),
-        ),
+        ("encoder", Msg::Str("kira-mmcif tests".into())),
+        ("dataBlocks", Msg::Array(data_blocks)),
     ]);
-
     let mut out = Vec::new();
     enc(&root, &mut out);
     out

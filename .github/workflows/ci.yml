@@ -67,3 +67,20 @@ jobs:
           toolchain: "1.100.0"
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features
+
+  numpy-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install numpy==2.2.6
+      - name: Test Rust export with NumPy
+        run: |
+          set -o pipefail
+          cargo run --quiet --features serde --example protein_ir_json -- \
+            tests/fixtures/interop/1ejg.cif.gz | python python/check_exchange.py

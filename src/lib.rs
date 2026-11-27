@@ -45,9 +45,12 @@ pub use formats::{
     read_mmcif_structure, read_pdb_from, read_pdb_structure, read_structure, read_structure_from,
     read_structure_from_bytes, read_structure_with_format, read_structure_with_options,
 };
+#[cfg(feature = "serde")]
+pub use ir::ProteinIrExchange;
 pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR};
-pub use metadata::{PolymerChain, PolymerPosition};
+pub use metadata::{ModelCifLocalMetric, PolymerChain, PolymerPosition};
 pub use model::{
-    Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
+    Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,
+    ResidueName, Structure,
 };
 pub use options::{AltlocSelect, AtomSet, ModelSelect, ParsedStructure, ReadOptions};

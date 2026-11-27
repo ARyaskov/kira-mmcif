@@ -481,11 +481,11 @@ ATOM C ALA A 1 2.0 3.0 4.0
     let parsed = read_structure_with_options(&f.path, &ReadOptions::default()).expect("lenient");
     assert_eq!(parsed.structure.atom_count(), 2);
     assert_eq!(parsed.warnings.len(), 1);
-    assert_eq!(parsed.warnings[0].line, Some(11));
+    assert_eq!(parsed.warnings[0].line, Some(12));
 
     let strict = read_structure_with_options(&f.path, &ReadOptions::strict());
     match strict {
-        Err(err @ MmCifError::Parse(_)) => assert_eq!(err.line(), Some(11)),
+        Err(err @ MmCifError::Parse(_)) => assert_eq!(err.line(), Some(12)),
         other => panic!("expected a located parse error, got {other:?}"),
     }
 }
@@ -1097,4 +1097,135 @@ fn declared_protein_sequence_includes_unobserved_positions() {
     let default = read_mmcif_from(cif.as_bytes(), &ReadOptions::default()).unwrap();
     assert!(default.polymer_chains.is_empty());
     assert_eq!(default.structure.atom_count(), 2);
+}
+
+#[test]
+fn modelcif_and_coordinate_b_factors_keep_separate_provenance() {
+    let cif = format!(
+        "{HDR}_atom_site.pdbx_PDB_model_num\n_atom_site.B_iso_or_equiv\n\
+         ATOM N ALA A 1 0 0 0 1 0\n\
+         ATOM CA ALA A 1 1 0 0 1 ?\n\
+         ATOM N GLY A 2 2 0 0 2 99.5\n\
+         _ma_qa_metric.id 7\n_ma_qa_metric.name 'local confidence'\n_ma_qa_metric.type pLDDT\n\
+         loop_\n_ma_qa_metric_local.model_id\n_ma_qa_metric_local.label_asym_id\n\
+         _ma_qa_metric_local.label_seq_id\n_ma_qa_metric_local.label_comp_id\n\
+         _ma_qa_metric_local.metric_id\n_ma_qa_metric_local.metric_value\n\
+         1 A 1 ALA 7 78.25\n2 A 2 GLY 7 0\n"
+    );
+    let opts = ReadOptions::strict().modelcif_metrics(true);
+    let parsed = read_mmcif_from(cif.as_bytes(), &opts).unwrap();
+    let atoms = &parsed.structure.models[0].chains[0].residues[0].atoms;
+    assert_eq!(atoms[0].b_factor_value(), Some(0.0));
+    assert_eq!(atoms[1].b_factor_value(), None);
+    assert!(parsed.polymer_chains.is_empty());
+    let [metric] = parsed.modelcif_local_metrics.as_slice() else {
+        panic!("expected the first model's local score");
+    };
+    assert_eq!(metric.kind.as_deref(), Some("pLDDT"));
+    assert_eq!(metric.name.as_deref(), Some("local confidence"));
+    assert_eq!(metric.value, 78.25);
+    let ir = kira_mmcif::ProteinIR::try_from(&parsed.structure).unwrap();
+    assert_eq!(ir.model_number, Some(1));
+    assert_eq!(ir.atoms.b_factor, [0.0, 0.0]);
+    assert_eq!(ir.atoms.b_factor_present, [true, false]);
+
+    let default = read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).unwrap();
+    assert!(default.modelcif_local_metrics.is_empty());
+    let second = read_mmcif_from(cif.as_bytes(), &opts.model(ModelSelect::Number(2))).unwrap();
+    assert_eq!(second.modelcif_local_metrics[0].value, 0.0);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn protein_ir_exchange_rejects_invalid_columns_and_ranges() {
+    let cif = format!("{HDR}ATOM N ALA A 1 0 0 0\n");
+    let parsed = read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).unwrap();
+    let mut ir = kira_mmcif::ProteinIR::try_from(&parsed.structure).unwrap();
+    let envelope = serde_json::to_value(ir.exchange().unwrap()).unwrap();
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(
+        envelope["protein_ir"]["atoms"]["occupancy_present"][0],
+        false
+    );
+    ir.atoms.y.clear();
+    assert!(matches!(
+        ir.exchange(),
+        Err(MmCifError::InvalidProteinIr(_))
+    ));
+    ir.atoms.y.push(0.0);
+    ir.residues[0].atom_count = 2;
+    assert!(matches!(
+        ir.exchange(),
+        Err(MmCifError::InvalidProteinIr(_))
+    ));
+}
+
+#[test]
+fn binary_cif_modelcif_metrics_come_from_the_coordinate_block() {
+    let definition = |name| {
+        bcif_category(
+            "_ma_qa_metric",
+            1,
+            vec![
+                ("id", build_int_encoded(&[7])),
+                ("name", build_string_array_encoded(&[name])),
+                ("type", build_string_array_encoded(&["pLDDT"])),
+            ],
+        )
+    };
+    let atom_site = bcif_category(
+        "_atom_site",
+        1,
+        vec![
+            ("label_atom_id", build_string_array_encoded(&["CA"])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"])),
+            ("label_asym_id", build_string_array_encoded(&["A"])),
+            ("label_seq_id", build_int_encoded(&[1])),
+            ("Cartn_x", build_float_encoded(&[0.0])),
+            ("Cartn_y", build_float_encoded(&[0.0])),
+            ("Cartn_z", build_float_encoded(&[0.0])),
+            ("B_iso_or_equiv", build_float_encoded(&[0.0])),
+            ("pdbx_PDB_model_num", build_int_encoded(&[9])),
+        ],
+    );
+    let local = bcif_category(
+        "_ma_qa_metric_local",
+        1,
+        vec![
+            ("model_id", build_int_encoded(&[9])),
+            ("label_asym_id", build_string_array_encoded(&["A"])),
+            ("label_seq_id", build_int_encoded(&[1])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"])),
+            ("metric_id", build_int_encoded(&[7])),
+            ("metric_value", build_float_encoded(&[83.75])),
+        ],
+    );
+    let bcif = build_bcif_blocks(vec![
+        vec![definition("discarded")],
+        vec![atom_site, local, definition("retained")],
+    ]);
+    let parsed =
+        read_bcif_from_bytes(&bcif, &ReadOptions::strict().modelcif_metrics(true)).unwrap();
+    assert_eq!(parsed.modelcif_local_metrics.len(), 1);
+    let metric = &parsed.modelcif_local_metrics[0];
+    assert_eq!(metric.name.as_deref(), Some("retained"));
+    assert_eq!(metric.model_num, 9);
+    assert_eq!(metric.value, 83.75);
+    let atom = &parsed.structure.models[0].chains[0].residues[0].atoms[0];
+    assert_eq!(atom.b_factor_value(), Some(0.0));
+    assert_eq!(atom.occupancy_value(), None);
+}
+
+#[test]
+fn author_identifier_literal_null_marker_survives_exchange() {
+    let cif =
+        format!("{HDR}_atom_site.auth_seq_id\nATOM N ALA A . 1 0 0 '.'\nATOM N ALA A . 2 0 0 .\n");
+    let parsed = read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).unwrap();
+    let ir = kira_mmcif::ProteinIR::try_from(&parsed.structure).unwrap();
+    assert_eq!(ir.residues.len(), 2);
+    assert_eq!(
+        ir.residues[0].author_seq_id.as_ref().unwrap().to_string(),
+        "."
+    );
+    assert_eq!(ir.residues[1].author_seq_id, None);
 }

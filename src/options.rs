@@ -1,4 +1,4 @@
-use crate::metadata::PolymerChain;
+use crate::metadata::{ModelCifLocalMetric, PolymerChain};
 use crate::model::{AtomName, Structure};
 
 /// Which model(s) to keep when the input contains more than one.
@@ -86,6 +86,8 @@ pub struct ReadOptions {
     pub map_modified_residues: bool,
     /// Read declared protein sequences and residue mappings from mmCIF/BinaryCIF.
     pub polymer_metadata: bool,
+    /// Read explicitly declared per-residue values from ModelCIF.
+    pub modelcif_metrics: bool,
     /// Cap on collected warnings. Further problems are still handled, just not
     /// recorded. Defaults to 256.
     pub max_warnings: usize,
@@ -101,6 +103,7 @@ impl Default for ReadOptions {
             include_polymer_hetatm: true,
             map_modified_residues: true,
             polymer_metadata: false,
+            modelcif_metrics: false,
             max_warnings: 256,
         }
     }
@@ -145,6 +148,11 @@ impl ReadOptions {
         self
     }
 
+    pub fn modelcif_metrics(mut self, value: bool) -> Self {
+        self.modelcif_metrics = value;
+        self
+    }
+
     pub fn map_modified_residues(mut self, value: bool) -> Self {
         self.map_modified_residues = value;
         self
@@ -157,6 +165,7 @@ pub struct ParsedStructure {
     pub structure: Structure,
     pub warnings: Vec<crate::error::Warning>,
     pub polymer_chains: Vec<PolymerChain>,
+    pub modelcif_local_metrics: Vec<ModelCifLocalMetric>,
 }
 
 impl ParsedStructure {

@@ -15,7 +15,8 @@ pub(crate) fn parse_mmcif<R: BufRead>(
 ) -> Result<ParsedStructure, MmCifError> {
     let mut tokenizer = Tokenizer::new(reader);
     let mut builder = StructureBuilder::new(opts.clone());
-    let mut metadata = opts.polymer_metadata.then(MetadataTables::default);
+    let mut metadata =
+        (opts.polymer_metadata || opts.modelcif_metrics).then(MetadataTables::default);
     let mut saw_atom_site = false;
     let mut saw_any_token = false;
     let mut kv_row = RowAcc::default();
@@ -93,9 +94,9 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                         if is_atom_site_item {
                             saw_atom_site = true;
                             kv_active = true;
-                            kv_row.capture(field, value.bytes, opts, line);
+                            kv_row.capture(field, value, opts, line);
                         } else if let Some(tables) = metadata.as_mut() {
-                            tables.capture_pair(&tag_buf, value.bytes, value.quoted);
+                            tables.capture_pair(opts, &tag_buf, value.bytes, value.quoted);
                         }
                     }
                 }
@@ -139,7 +140,9 @@ fn parse_loop<R: BufRead>(
         if tag_count == 0 {
             atom_site = starts_with_ci(token.bytes, b"_atom_site.");
             if metadata.is_some() {
-                category = Category::from_tag(token.bytes).map(|(category, _)| category);
+                category = Category::from_tag(token.bytes)
+                    .map(|(category, _)| category)
+                    .filter(|category| category.enabled(opts));
             }
         }
         if atom_site {
@@ -188,7 +191,7 @@ fn parse_loop<R: BufRead>(
             row_line = token.line;
         }
         if atom_site {
-            row.capture(dispatch[value_index], token.bytes, opts, row_line);
+            row.capture(dispatch[value_index], token, opts, row_line);
         } else if !metadata_row.is_empty()
             && let Some(index) = metadata_cols[value_index]
         {
@@ -340,8 +343,8 @@ struct RowAcc {
     y: f32,
     z: f32,
     coords_seen: u8,
-    occupancy: f32,
-    b_factor: f32,
+    occupancy: Option<f32>,
+    b_factor: Option<f32>,
     model: i32,
     filtered: bool,
     error: Option<(Option<u64>, String)>,
@@ -369,8 +372,8 @@ impl Default for RowAcc {
             y: 0.0,
             z: 0.0,
             coords_seen: 0,
-            occupancy: 1.0,
-            b_factor: 0.0,
+            occupancy: None,
+            b_factor: None,
             model: 1,
             filtered: false,
             error: None,
@@ -385,7 +388,8 @@ impl RowAcc {
         }
     }
 
-    fn capture(&mut self, field: Field, token: &[u8], opts: &ReadOptions, line: u64) {
+    fn capture(&mut self, field: Field, value: Token<'_>, opts: &ReadOptions, line: u64) {
+        let token = value.bytes;
         if self.filtered && field != Field::ModelNum && field != Field::GroupPdb {
             return;
         }
@@ -444,7 +448,9 @@ impl RowAcc {
             }
             Field::AuthSeqId => {
                 self.auth_seq_seen = true;
-                self.auth_seq = AuthorSeqId::from_bytes(token);
+                self.auth_seq = (value.quoted || !is_null(token))
+                    .then(|| AuthorSeqId::from_cif_value(token))
+                    .flatten();
             }
             Field::InsCode => {
                 self.ins = if is_null(token) || token.is_empty() {
@@ -483,16 +489,8 @@ impl RowAcc {
                     format!("invalid Cartn_z: {}", String::from_utf8_lossy(token)),
                 ),
             },
-            Field::Occupancy => {
-                if let Some(v) = parse_f32(token) {
-                    self.occupancy = v;
-                }
-            }
-            Field::BIso => {
-                if let Some(v) = parse_f32(token) {
-                    self.b_factor = v;
-                }
-            }
+            Field::Occupancy => self.occupancy = parse_f32(token),
+            Field::BIso => self.b_factor = parse_f32(token),
             Field::LabelAltId => {
                 self.altloc = if is_null(token) || token.is_empty() {
                     None
