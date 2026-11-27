@@ -392,3 +392,30 @@ fn atom_site_schema_is_shared_by_items_loops_and_binary_columns() {
     let error = read_bcif_from_bytes(&build_bcif(1, columns), &ReadOptions::strict()).unwrap_err();
     assert!(error.to_string().contains("duplicate atom_site column"));
 }
+
+#[test]
+fn malformed_modelcif_rows_are_located_and_counted_after_warning_cap() {
+    let cif = format!(
+        "{HDR}ATOM CA ALA A 1 0 0 0\n\
+        loop_\n_ma_qa_metric_local.model_id\n_ma_qa_metric_local.label_asym_id\n\
+        _ma_qa_metric_local.label_seq_id\n_ma_qa_metric_local.label_comp_id\n\
+        _ma_qa_metric_local.metric_id\n_ma_qa_metric_local.metric_value\n\
+        1 A 1 ALA 1 bad\n1 A 1 ALA 1 ?\n1 A 1 ALA 1 0.75\n"
+    );
+    let strict = read_mmcif_from(
+        cif.as_bytes(),
+        &ReadOptions::strict().modelcif_metrics(true),
+    )
+    .unwrap_err();
+    assert!(strict.to_string().contains("_ma_qa_metric_local"));
+    assert!(strict.to_string().contains("metric_value"));
+    assert!(strict.line().is_some());
+
+    let mut opts = ReadOptions::default().modelcif_metrics(true);
+    opts.max_warnings = 0;
+    let lenient = read_mmcif_from(cif.as_bytes(), &opts).unwrap();
+    assert_eq!(lenient.modelcif_local_metrics.len(), 1);
+    assert_eq!(lenient.stats.malformed_metadata_rows, 2);
+    assert_eq!(lenient.stats.malformed_coordinate_rows, 0);
+    assert_eq!(lenient.stats.warnings_suppressed, 2);
+}

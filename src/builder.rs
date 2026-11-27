@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use smallvec::SmallVec;
 
 use crate::error::{MmCifError, Warning};
-use crate::metadata::MetadataTables;
+use crate::metadata::{MetadataOrigin, MetadataTables};
 use crate::model::{
     AltlocId, Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model,
     Residue, ResidueName, Structure,
 };
-use crate::options::{AltlocSelect, ModelSelect, ParsedStructure, ReadOptions};
+use crate::options::{AltlocSelect, ModelSelect, ParseStats, ParsedStructure, ReadOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AtomGroup {
@@ -133,7 +133,8 @@ pub(crate) struct StructureBuilder {
     first_model: Option<i32>,
     last_model: Option<usize>,
     warnings: Vec<Warning>,
-    dropped: u64,
+    warning_count: u64,
+    stats: ParseStats,
     next_anonymous: u32,
     last_anonymous: Option<(usize, u32, u32)>,
 }
@@ -147,7 +148,8 @@ impl StructureBuilder {
             first_model: None,
             last_model: None,
             warnings: Vec::new(),
-            dropped: 0,
+            warning_count: 0,
+            stats: ParseStats::default(),
             next_anonymous: 0,
             last_anonymous: None,
         }
@@ -158,7 +160,7 @@ impl StructureBuilder {
     }
 
     pub(crate) fn warn(&mut self, line: Option<u64>, message: impl Into<String>) {
-        self.dropped += 1;
+        self.warning_count += 1;
         if self.warnings.len() < self.opts.max_warnings {
             self.warnings.push(Warning {
                 line,
@@ -173,6 +175,7 @@ impl StructureBuilder {
         message: impl Into<String>,
     ) -> Result<(), MmCifError> {
         if self.opts.lenient {
+            self.stats.malformed_coordinate_rows += 1;
             self.warn(line, format!("row skipped: {}", message.into()));
             Ok(())
         } else {
@@ -317,16 +320,8 @@ impl StructureBuilder {
         {
             return Err(MmCifError::ModelNotFound(number));
         }
-        if self.dropped > self.warnings.len() as u64 {
-            let extra = self.dropped - self.warnings.len() as u64;
-            self.warnings.push(Warning {
-                line: None,
-                message: format!("{extra} further problems not reported"),
-            });
-        }
-
         let mut models = Vec::with_capacity(self.models.len());
-        for model in self.models {
+        for model in std::mem::take(&mut self.models) {
             let mut chains = Vec::with_capacity(model.chains.len());
             for mut chain in model.chains {
                 if self.opts.altloc != AltlocSelect::FirstAtom {
@@ -363,11 +358,44 @@ impl StructureBuilder {
             .filter(|_| self.opts.polymer_metadata)
             .map(|tables| tables.apply_polymer_metadata(&mut structure))
             .unwrap_or_default();
-        let modelcif_local_metrics = metadata
-            .as_ref()
-            .filter(|_| self.opts.modelcif_metrics)
-            .map(|tables| tables.modelcif_metrics(&structure))
-            .unwrap_or_default();
+        let modelcif_local_metrics =
+            if let Some(tables) = metadata.as_ref().filter(|_| self.opts.modelcif_metrics) {
+                tables.modelcif_metrics(&structure, |origin, category, field| {
+                    let (line, message) = match origin {
+                        MetadataOrigin::Text(line) => {
+                            (line, format!("{category}: invalid or missing {field}"))
+                        }
+                        MetadataOrigin::Binary(row) => (
+                            None,
+                            format!("BinaryCIF {category} row {row}: invalid or missing {field}"),
+                        ),
+                    };
+                    if self.opts.lenient {
+                        self.stats.malformed_metadata_rows += 1;
+                        self.warn(line, message);
+                        Ok(())
+                    } else {
+                        Err(match line {
+                            Some(line) => MmCifError::parse_at(line, message),
+                            None => MmCifError::parse(message),
+                        })
+                    }
+                })?
+            } else {
+                Vec::new()
+            };
+        self.stats.warnings_suppressed = self
+            .warning_count
+            .saturating_sub(self.warnings.len() as u64);
+        if self.stats.warnings_suppressed > 0 {
+            self.warnings.push(Warning {
+                line: None,
+                message: format!(
+                    "{} further problems not reported",
+                    self.stats.warnings_suppressed
+                ),
+            });
+        }
         if structure.models.iter().all(|model| model.chains.is_empty()) {
             self.warnings.push(Warning {
                 line: None,
@@ -377,6 +405,7 @@ impl StructureBuilder {
         Ok(ParsedStructure {
             structure,
             warnings: self.warnings,
+            stats: self.stats,
             polymer_chains,
             modelcif_local_metrics,
         })

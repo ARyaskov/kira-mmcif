@@ -2,7 +2,7 @@ use crate::atom_site::{Field, Fields, require_columns};
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::{TEXT_LIMIT, read_text_line};
-use crate::metadata::{Category, MetadataTables, metadata_value};
+use crate::metadata::{Category, MetadataOrigin, MetadataTables, metadata_value};
 use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
 use crate::options::{ParsedStructure, ReadOptions};
@@ -129,7 +129,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                         if is_atom_site_item {
                             kv_row.capture(field, value, opts, line);
                         } else if let Some(tables) = metadata.as_mut() {
-                            tables.capture_pair(opts, &tag_buf, value.bytes, value.quoted);
+                            tables.capture_pair(opts, &tag_buf, value.bytes, value.quoted, line);
                         }
                     }
                 }
@@ -272,6 +272,7 @@ fn parse_loop<R: BufRead>(
                 tables.push(
                     category,
                     std::mem::replace(&mut metadata_row, category.new_row()),
+                    MetadataOrigin::Text(Some(row_line)),
                 );
             }
             value_index = 0;

@@ -188,11 +188,21 @@ impl ReadOptions {
     }
 }
 
+/// Counts remain available when stored warnings are capped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParseStats {
+    pub malformed_coordinate_rows: u64,
+    pub malformed_metadata_rows: u64,
+    pub recovered_unidentified_residues: u64,
+    pub warnings_suppressed: u64,
+}
+
 /// A structure plus everything the reader had to work around to produce it.
 #[derive(Debug, Clone)]
 pub struct ParsedStructure {
     pub structure: Structure,
     pub warnings: Vec<crate::error::Warning>,
+    pub stats: ParseStats,
     pub polymer_chains: Vec<PolymerChain>,
     pub modelcif_local_metrics: Vec<ModelCifLocalMetric>,
 }

@@ -9,7 +9,7 @@ use crate::atom_site::{Field, Fields, require_columns};
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::DecodeBudget;
-use crate::metadata::{Category, MetadataTables, metadata_value};
+use crate::metadata::{Category, MetadataOrigin, MetadataTables, metadata_value};
 use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
 use crate::options::{ParsedStructure, ReadOptions};
@@ -165,7 +165,7 @@ fn decode_metadata(
                 ))
             })
             .collect::<Result<Vec<_>, MmCifError>>()?;
-        budget.charge::<crate::metadata::MetadataRow>(count)?;
+        budget.charge::<(crate::metadata::MetadataRow, MetadataOrigin)>(count)?;
         budget.charge::<Option<String>>(count.saturating_mul(category.column_count()))?;
         for row in 0..count {
             let mut values = category.new_row();
@@ -175,7 +175,7 @@ fn decode_metadata(
                     values[*index] = Some(value.clone());
                 }
             }
-            tables.push(category, values);
+            tables.push(category, values, MetadataOrigin::Binary(row + 1));
         }
     }
     Ok(tables)

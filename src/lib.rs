@@ -55,4 +55,6 @@ pub use model::{
     AltlocId, Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model,
     Residue, ResidueName, Structure,
 };
-pub use options::{AltlocSelect, AtomSet, ModelSelect, ParsedStructure, ReadLimits, ReadOptions};
+pub use options::{
+    AltlocSelect, AtomSet, ModelSelect, ParseStats, ParsedStructure, ReadLimits, ReadOptions,
+};

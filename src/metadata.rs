@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::error::MmCifError;
 use crate::model::{AuthorSeqId, ChainId, CompId, Structure};
 use crate::numeric::parse_f32;
 use crate::options::ReadOptions;
@@ -167,16 +168,23 @@ pub(crate) fn metadata_value(bytes: &[u8], quoted: bool) -> Option<String> {
 
 #[derive(Default)]
 struct Table {
-    rows: Vec<MetadataRow>,
+    rows: Vec<(MetadataRow, MetadataOrigin)>,
     single_row: MetadataRow,
+    single_line: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataOrigin {
+    Text(Option<u64>),
+    Binary(usize),
 }
 
 #[derive(Default)]
 pub(crate) struct MetadataTables([Table; Category::ALL.len()]);
 
 impl MetadataTables {
-    pub(crate) fn push(&mut self, category: Category, row: MetadataRow) {
-        self.0[category as usize].rows.push(row);
+    pub(crate) fn push(&mut self, category: Category, row: MetadataRow, origin: MetadataOrigin) {
+        self.0[category as usize].rows.push((row, origin));
     }
 
     pub(crate) fn capture_pair(
@@ -185,12 +193,15 @@ impl MetadataTables {
         tag: &[u8],
         value: &[u8],
         quoted: bool,
+        line: u64,
     ) {
         if let Some((category, column)) = Category::from_tag(tag)
             && category.enabled(opts)
             && let Some(index) = category.column(column)
         {
-            let row = &mut self.0[category as usize].single_row;
+            let table = &mut self.0[category as usize];
+            table.single_line.get_or_insert(line);
+            let row = &mut table.single_row;
             if row.is_empty() {
                 *row = category.new_row();
             }
@@ -198,63 +209,89 @@ impl MetadataTables {
         }
     }
 
-    fn rows(&self, category: Category) -> impl Iterator<Item = &MetadataRow> {
+    fn located_rows(
+        &self,
+        category: Category,
+    ) -> impl Iterator<Item = (&MetadataRow, MetadataOrigin)> {
         let table = &self.0[category as usize];
-        table
-            .rows
-            .iter()
-            .chain(Some(&table.single_row).filter(|row| !row.is_empty()))
+        table.rows.iter().map(|(row, origin)| (row, *origin)).chain(
+            (!table.single_row.is_empty())
+                .then_some((&table.single_row, MetadataOrigin::Text(table.single_line))),
+        )
     }
 
-    pub(crate) fn modelcif_metrics(&self, structure: &Structure) -> Vec<ModelCifLocalMetric> {
-        let definitions: HashMap<_, _> = self
-            .rows(Category::QaMetric)
-            .filter_map(|row| {
-                let [Some(id), name, kind] = row.as_slice() else {
-                    return None;
-                };
-                Some((id.as_str(), (name, kind)))
-            })
-            .collect();
+    fn rows(&self, category: Category) -> impl Iterator<Item = &MetadataRow> {
+        self.located_rows(category).map(|(row, _)| row)
+    }
+
+    pub(crate) fn modelcif_metrics(
+        &self,
+        structure: &Structure,
+        mut bad: impl FnMut(MetadataOrigin, &str, &str) -> Result<(), MmCifError>,
+    ) -> Result<Vec<ModelCifLocalMetric>, MmCifError> {
+        let mut definitions = HashMap::new();
+        for (row, origin) in self.located_rows(Category::QaMetric) {
+            let [Some(id), name, kind] = row.as_slice() else {
+                bad(origin, "_ma_qa_metric", "id")?;
+                continue;
+            };
+            if definitions.insert(id.as_str(), (name, kind)).is_some() {
+                bad(origin, "_ma_qa_metric", "duplicate id")?;
+            }
+        }
         let models: std::collections::HashSet<_> =
             structure.models.iter().map(|model| model.num).collect();
-
-        self.rows(Category::QaMetricLocal)
-            .filter_map(|row| {
-                let [
-                    Some(model),
-                    Some(chain),
-                    Some(seq),
-                    component,
-                    Some(id),
-                    Some(value),
-                ] = row.as_slice()
-                else {
-                    return None;
-                };
-                let model_num = model.parse().ok()?;
+        let mut metrics = Vec::new();
+        for (row, origin) in self.located_rows(Category::QaMetricLocal) {
+            let result = (|| {
+                let model_num = row[0]
+                    .as_deref()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("model_id")?;
                 if !models.contains(&model_num) {
-                    return None;
+                    return Ok(None);
                 }
+                let chain_id = row[1]
+                    .as_deref()
+                    .and_then(ChainId::from_label_asym_id)
+                    .filter(|id| !id.is_empty())
+                    .ok_or("label_asym_id")?;
+                let label_seq_id = row[2]
+                    .as_deref()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("label_seq_id")?;
+                let comp_id = row[3]
+                    .as_deref()
+                    .map(|value| CompId::from_bytes(value.as_bytes()).ok_or("label_comp_id"))
+                    .transpose()?;
+                let metric_id = row[4].as_ref().ok_or("metric_id")?;
+                let value = row[5]
+                    .as_deref()
+                    .and_then(|value| parse_f32(value.as_bytes()))
+                    .ok_or("metric_value")?;
                 let (name, kind) = definitions
-                    .get(id.as_str())
+                    .get(metric_id.as_str())
                     .map_or((None, None), |(name, kind)| {
                         ((*name).clone(), (*kind).clone())
                     });
-                Some(ModelCifLocalMetric {
+                Ok(Some(ModelCifLocalMetric {
                     model_num,
-                    chain_id: ChainId::from_label_asym_id(chain)?,
-                    label_seq_id: seq.parse().ok()?,
-                    comp_id: component
-                        .as_ref()
-                        .and_then(|value| CompId::from_bytes(value.as_bytes())),
-                    metric_id: id.clone(),
+                    chain_id,
+                    label_seq_id,
+                    comp_id,
+                    metric_id: metric_id.clone(),
                     name,
                     kind,
-                    value: parse_f32(value.as_bytes())?,
-                })
-            })
-            .collect()
+                    value,
+                }))
+            })();
+            match result {
+                Ok(Some(metric)) => metrics.push(metric),
+                Ok(None) => {}
+                Err(field) => bad(origin, "_ma_qa_metric_local", field)?,
+            }
+        }
+        Ok(metrics)
     }
 
     pub(crate) fn apply_polymer_metadata(&self, structure: &mut Structure) -> Vec<PolymerChain> {
