@@ -1,3 +1,4 @@
+use crate::atom_site::{Field, Fields, require_columns};
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::{TEXT_LIMIT, read_text_line};
@@ -22,6 +23,9 @@ pub(crate) fn parse_mmcif<R: BufRead>(
     let mut saw_any_token = false;
     let mut kv_row = RowAcc::default();
     let mut kv_active = false;
+    let mut kv_fields = Fields::default();
+    let mut kv_invalid = false;
+    let mut kv_line = None;
     let mut tag_buf: Vec<u8> = Vec::with_capacity(64);
 
     enum Action {
@@ -59,7 +63,10 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                 // Concatenated files would otherwise merge unrelated entries
                 // into one model.
                 if kv_active {
-                    kv_row.emit(&mut builder, None)?;
+                    finish_item_row(&mut kv_row, &mut builder, kv_fields, kv_invalid, kv_line)?;
+                    kv_fields = Fields::default();
+                    kv_invalid = false;
+                    kv_line = None;
                     kv_row = RowAcc::default();
                     kv_active = false;
                 }
@@ -72,7 +79,10 @@ pub(crate) fn parse_mmcif<R: BufRead>(
             }
             Action::Loop => {
                 if kv_active {
-                    kv_row.emit(&mut builder, None)?;
+                    finish_item_row(&mut kv_row, &mut builder, kv_fields, kv_invalid, kv_line)?;
+                    kv_fields = Fields::default();
+                    kv_invalid = false;
+                    kv_line = None;
                     kv_row = RowAcc::default();
                     kv_active = false;
                 }
@@ -83,18 +93,40 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                 // row. Small predicted models and hand-written test files use
                 // this form, which is valid CIF.
                 let line = tokenizer.line();
-                let field = if starts_with_ci(&tag_buf, b"_atom_site.") {
-                    Field::from_tag(&tag_buf)
-                } else {
-                    Field::Ignore
-                };
+                let field = Field::from_tag(&tag_buf);
                 let is_atom_site_item = starts_with_ci(&tag_buf, b"_atom_site.");
+                if is_atom_site_item {
+                    saw_atom_site = true;
+                    kv_active = true;
+                    kv_line.get_or_insert(line);
+                    if !kv_fields.insert(field) {
+                        builder.bad_row(
+                            Some(line),
+                            format!("duplicate CIF item {}", String::from_utf8_lossy(&tag_buf)),
+                        )?;
+                        kv_invalid = true;
+                    }
+                }
                 match tokenizer.next_token()? {
-                    None => break,
+                    None => {
+                        builder.bad_row(
+                            Some(line),
+                            format!("missing value for {}", String::from_utf8_lossy(&tag_buf)),
+                        )?;
+                        kv_invalid |= is_atom_site_item;
+                        break;
+                    }
+                    Some(value) if !value.quoted && is_loop_terminator(value.bytes) => {
+                        let next = value.bytes.to_vec();
+                        tokenizer.push_back(&next, false);
+                        builder.bad_row(
+                            Some(line),
+                            format!("missing value for {}", String::from_utf8_lossy(&tag_buf)),
+                        )?;
+                        kv_invalid |= is_atom_site_item;
+                    }
                     Some(value) => {
                         if is_atom_site_item {
-                            saw_atom_site = true;
-                            kv_active = true;
                             kv_row.capture(field, value, opts, line);
                         } else if let Some(tables) = metadata.as_mut() {
                             tables.capture_pair(opts, &tag_buf, value.bytes, value.quoted);
@@ -106,7 +138,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
     }
 
     if kv_active {
-        kv_row.emit(&mut builder, None)?;
+        finish_item_row(&mut kv_row, &mut builder, kv_fields, kv_invalid, kv_line)?;
     }
 
     if !saw_any_token {
@@ -119,6 +151,25 @@ pub(crate) fn parse_mmcif<R: BufRead>(
     builder.finish(metadata)
 }
 
+fn finish_item_row(
+    row: &mut RowAcc,
+    builder: &mut StructureBuilder,
+    fields: Fields,
+    invalid: bool,
+    line: Option<u64>,
+) -> Result<(), MmCifError> {
+    if invalid {
+        return Ok(());
+    }
+    if let Err(error) = require_columns(fields) {
+        if !builder.options().lenient {
+            return Err(error);
+        }
+        return builder.bad_row(line, error.to_string());
+    }
+    row.emit(builder, line)
+}
+
 /// Returns true if the consumed loop was an `_atom_site` loop.
 fn parse_loop<R: BufRead>(
     tokenizer: &mut Tokenizer<R>,
@@ -127,6 +178,7 @@ fn parse_loop<R: BufRead>(
     mut metadata: Option<&mut MetadataTables>,
 ) -> Result<bool, MmCifError> {
     let mut dispatch = Vec::new();
+    let mut fields = Fields::default();
     let mut metadata_cols = Vec::new();
     let mut category = None;
     let mut tag_count = 0usize;
@@ -147,7 +199,17 @@ fn parse_loop<R: BufRead>(
             }
         }
         if atom_site {
-            dispatch.push(Field::from_tag(token.bytes));
+            let field = Field::from_tag(token.bytes);
+            if !fields.insert(field) {
+                return Err(MmCifError::parse_at(
+                    token.line,
+                    format!(
+                        "duplicate CIF column {}",
+                        String::from_utf8_lossy(token.bytes)
+                    ),
+                ));
+            }
+            dispatch.push(field);
         } else if let Some(category) = category {
             let column = Category::from_tag(token.bytes)
                 .and_then(|(tag_category, column)| (tag_category == category).then_some(column))
@@ -161,7 +223,7 @@ fn parse_loop<R: BufRead>(
         return Err(MmCifError::parse_at(tokenizer.line(), "loop_ without tags"));
     }
     if atom_site {
-        require_columns(&dispatch)?;
+        require_columns(fields)?;
     }
 
     let mut value_index = 0;
@@ -221,35 +283,6 @@ fn parse_loop<R: BufRead>(
     Ok(atom_site)
 }
 
-/// The reader needs a name, a component, coordinates, some chain id and some
-/// residue number. Everything else is optional, which lets it read the reduced
-/// `_atom_site` loops written by prediction and docking tools.
-fn require_columns(dispatch: &[Field]) -> Result<(), MmCifError> {
-    let has = |f: Field| dispatch.contains(&f);
-    if !has(Field::LabelAtomId) {
-        return Err(MmCifError::MissingField("_atom_site.label_atom_id"));
-    }
-    if !has(Field::LabelCompId) {
-        return Err(MmCifError::MissingField("_atom_site.label_comp_id"));
-    }
-    if !has(Field::CartnX) {
-        return Err(MmCifError::MissingField("_atom_site.Cartn_x"));
-    }
-    if !has(Field::CartnY) {
-        return Err(MmCifError::MissingField("_atom_site.Cartn_y"));
-    }
-    if !has(Field::CartnZ) {
-        return Err(MmCifError::MissingField("_atom_site.Cartn_z"));
-    }
-    if !has(Field::LabelAsymId) && !has(Field::AuthAsymId) {
-        return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
-    }
-    if !has(Field::LabelSeqId) && !has(Field::AuthSeqId) {
-        return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
-    }
-    Ok(())
-}
-
 fn is_loop_terminator(token: &[u8]) -> bool {
     eq_ci(token, b"loop_")
         || eq_ci(token, b"stop_")
@@ -267,57 +300,6 @@ fn starts_with_ci(token: &[u8], prefix: &[u8]) -> bool {
 #[inline]
 fn eq_ci(a: &[u8], b: &[u8]) -> bool {
     a.eq_ignore_ascii_case(b)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Field {
-    Ignore,
-    GroupPdb,
-    LabelAtomId,
-    LabelCompId,
-    LabelAsymId,
-    LabelEntityId,
-    LabelSeqId,
-    CartnX,
-    CartnY,
-    CartnZ,
-    LabelAltId,
-    ModelNum,
-    AuthAsymId,
-    AuthSeqId,
-    InsCode,
-    Occupancy,
-    BIso,
-}
-
-impl Field {
-    fn from_tag(tag: &[u8]) -> Self {
-        // CIF tags are case-insensitive.
-        const TABLE: &[(&[u8], Field)] = &[
-            (b"_atom_site.group_PDB", Field::GroupPdb),
-            (b"_atom_site.label_atom_id", Field::LabelAtomId),
-            (b"_atom_site.label_comp_id", Field::LabelCompId),
-            (b"_atom_site.label_asym_id", Field::LabelAsymId),
-            (b"_atom_site.label_entity_id", Field::LabelEntityId),
-            (b"_atom_site.label_seq_id", Field::LabelSeqId),
-            (b"_atom_site.Cartn_x", Field::CartnX),
-            (b"_atom_site.Cartn_y", Field::CartnY),
-            (b"_atom_site.Cartn_z", Field::CartnZ),
-            (b"_atom_site.label_alt_id", Field::LabelAltId),
-            (b"_atom_site.pdbx_PDB_model_num", Field::ModelNum),
-            (b"_atom_site.auth_asym_id", Field::AuthAsymId),
-            (b"_atom_site.auth_seq_id", Field::AuthSeqId),
-            (b"_atom_site.pdbx_PDB_ins_code", Field::InsCode),
-            (b"_atom_site.occupancy", Field::Occupancy),
-            (b"_atom_site.B_iso_or_equiv", Field::BIso),
-        ];
-        for (name, field) in TABLE {
-            if eq_ci(tag, name) {
-                return *field;
-            }
-        }
-        Self::Ignore
-    }
 }
 
 /// One `_atom_site` row under construction.

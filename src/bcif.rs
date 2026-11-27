@@ -5,6 +5,7 @@
 //! string columns keep their dictionary instead of being expanded into one
 //! `String` per row.
 
+use crate::atom_site::{Field, Fields, require_columns};
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::limits::DecodeBudget;
@@ -66,6 +67,7 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
     )?;
 
     let mut decoded = AtomSiteColumns::default();
+    let mut fields = Fields::default();
     for column in columns {
         let Some(name) = get_key(column, "name").and_then(MpValue::as_str) else {
             continue;
@@ -74,23 +76,29 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
         // is never decoded. A full `atom_site` category has around twenty
         // columns and this uses at most eleven of them.
         let column_name = name;
-        let slot = match name {
-            "group_PDB" => &mut decoded.group_pdb,
-            "label_atom_id" => &mut decoded.label_atom_id,
-            "label_comp_id" => &mut decoded.label_comp_id,
-            "label_asym_id" => &mut decoded.label_asym_id,
-            "label_entity_id" if opts.polymer_metadata => &mut decoded.label_entity_id,
-            "label_seq_id" => &mut decoded.label_seq_id,
-            "Cartn_x" => &mut decoded.cartn_x,
-            "Cartn_y" => &mut decoded.cartn_y,
-            "Cartn_z" => &mut decoded.cartn_z,
-            "label_alt_id" => &mut decoded.label_alt_id,
-            "pdbx_PDB_model_num" => &mut decoded.model_num,
-            "auth_asym_id" => &mut decoded.auth_asym_id,
-            "auth_seq_id" => &mut decoded.auth_seq_id,
-            "pdbx_PDB_ins_code" => &mut decoded.ins_code,
-            "occupancy" => &mut decoded.occupancy,
-            "B_iso_or_equiv" => &mut decoded.b_iso,
+        let field = Field::from_name(name.as_bytes());
+        if !fields.insert(field) {
+            return Err(MmCifError::parse(format!(
+                "BinaryCIF: duplicate atom_site column {name}"
+            )));
+        }
+        let slot = match field {
+            Field::GroupPdb => &mut decoded.group_pdb,
+            Field::LabelAtomId => &mut decoded.label_atom_id,
+            Field::LabelCompId => &mut decoded.label_comp_id,
+            Field::LabelAsymId => &mut decoded.label_asym_id,
+            Field::LabelEntityId if opts.polymer_metadata => &mut decoded.label_entity_id,
+            Field::LabelSeqId => &mut decoded.label_seq_id,
+            Field::CartnX => &mut decoded.cartn_x,
+            Field::CartnY => &mut decoded.cartn_y,
+            Field::CartnZ => &mut decoded.cartn_z,
+            Field::LabelAltId => &mut decoded.label_alt_id,
+            Field::ModelNum => &mut decoded.model_num,
+            Field::AuthAsymId => &mut decoded.auth_asym_id,
+            Field::AuthSeqId => &mut decoded.auth_seq_id,
+            Field::InsCode => &mut decoded.ins_code,
+            Field::Occupancy => &mut decoded.occupancy,
+            Field::BIso => &mut decoded.b_iso,
             _ => continue,
         };
         *slot = Some(
@@ -106,7 +114,7 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
         );
     }
 
-    decoded.validate_required()?;
+    require_columns(fields)?;
     let metadata = (opts.polymer_metadata || opts.modelcif_metrics)
         .then(|| decode_metadata(categories, &opts, &budget))
         .transpose()?;
@@ -460,33 +468,6 @@ struct AtomSiteColumns {
     ins_code: Option<DecodedColumn>,
     occupancy: Option<DecodedColumn>,
     b_iso: Option<DecodedColumn>,
-}
-
-impl AtomSiteColumns {
-    fn validate_required(&self) -> Result<(), MmCifError> {
-        if self.label_atom_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_atom_id"));
-        }
-        if self.label_comp_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_comp_id"));
-        }
-        if self.cartn_x.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.Cartn_x"));
-        }
-        if self.cartn_y.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.Cartn_y"));
-        }
-        if self.cartn_z.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.Cartn_z"));
-        }
-        if self.label_asym_id.is_none() && self.auth_asym_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
-        }
-        if self.label_seq_id.is_none() && self.auth_seq_id.is_none() {
-            return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
-        }
-        Ok(())
-    }
 }
 
 /// A decoded column: its values plus the "missing" bitmap

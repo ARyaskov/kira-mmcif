@@ -361,3 +361,34 @@ fn multi_character_alternates_survive_selection_and_ir_conversion() {
         );
     }
 }
+
+#[test]
+fn atom_site_schema_is_shared_by_items_loops_and_binary_columns() {
+    let broken_item = b"data_x\n_atom_site.label_atom_id\n_atom_site.label_comp_id ALA\n";
+    let error = read_mmcif_from(&broken_item[..], &ReadOptions::strict()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing value for _atom_site.label_atom_id")
+    );
+    let incomplete = b"data_x\n_atom_site.label_atom_id CA\n";
+    assert!(matches!(
+        read_mmcif_from(&incomplete[..], &ReadOptions::strict()),
+        Err(MmCifError::MissingField(_))
+    ));
+    let duplicate = format!("{HDR}_ATOM_SITE.CARTN_X\nATOM N ALA A 1 0 0 0 1\n");
+    assert!(
+        read_mmcif_from(duplicate.as_bytes(), &ReadOptions::strict())
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate CIF column")
+    );
+
+    let mut columns = binary_coordinate_columns();
+    columns.push(("CARTN_X", build_int_encoded(&[12])));
+    let ok = read_bcif_from_bytes(&build_bcif(1, columns.clone()), &ReadOptions::strict()).unwrap();
+    assert_eq!(ok.structure.models[0].chains[0].residues[0].atoms[0].x, 12.);
+    columns.push(("Cartn_x", build_int_encoded(&[99])));
+    let error = read_bcif_from_bytes(&build_bcif(1, columns), &ReadOptions::strict()).unwrap_err();
+    assert!(error.to_string().contains("duplicate atom_site column"));
+}

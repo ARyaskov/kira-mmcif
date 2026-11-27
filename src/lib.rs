@@ -24,6 +24,7 @@
 //! binaries stay portable. Do not add `-C target-cpu=native` unless you control
 //! the machine that runs the result.
 
+mod atom_site;
 mod bcif;
 mod builder;
 mod ccd_parents;
