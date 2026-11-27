@@ -51,6 +51,12 @@ impl AtomSoA {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResidueIR {
     pub chain_id: ChainId,
+    /// Index in `ProteinIR::chains`. Absent in older serialized records.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub chain_idx: Option<u32>,
+    /// Source label position.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_seq_id: Option<i32>,
     /// Amino-acid index; `255` for [`crate::ResidueName::UNK`].
     pub residue_name: u8,
     /// The component id as written, e.g. `MSE` for a residue reported as `MET`.
@@ -81,8 +87,16 @@ pub struct ResidueIR {
 pub struct ChainIR {
     pub chain_id: ChainId,
     pub auth_chain_id: ChainId,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_chain_id: Option<ChainId>,
     pub residue_start: u32,
     pub residue_end: u32,
+}
+
+/// A polymer position represented by one or more coordinate residue variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResiduePositionIR {
+    pub variant_indices: Vec<u32>,
 }
 
 impl ChainIR {
@@ -165,16 +179,18 @@ impl ProteinIR {
         }
 
         let mut residue_start = 0;
-        for chain in &self.chains {
+        for (chain_idx, chain) in self.chains.iter().enumerate() {
             let start = chain.residue_start as usize;
             let end = chain.residue_end as usize;
             if start != residue_start || end < start || end > self.residues.len() {
                 return Err(MmCifError::InvalidProteinIr("invalid chain residue range"));
             }
-            if self.residues[start..end]
-                .iter()
-                .any(|residue| residue.chain_id != chain.chain_id)
-            {
+            if self.residues[start..end].iter().any(|residue| {
+                residue.chain_id != chain.chain_id
+                    || residue
+                        .chain_idx
+                        .is_some_and(|index| index as usize != chain_idx)
+            }) {
                 return Err(MmCifError::InvalidProteinIr(
                     "residue belongs to the wrong chain",
                 ));
@@ -199,11 +215,63 @@ impl ProteinIR {
         })
     }
 
-    /// One-letter sequence of a chain, `X` for unknown residues.
+    /// Coordinate positions in chain order, retaining every component variant.
+    pub fn chain_positions(&self, chain: &ChainIR) -> Vec<ResiduePositionIR> {
+        #[derive(PartialEq, Eq, Hash)]
+        enum Key<'a> {
+            Label(i32),
+            Author(&'a AuthorSeqId, u8),
+            Legacy(i32, u8),
+        }
+
+        let mut keyed = std::collections::HashMap::new();
+        let mut positions: Vec<ResiduePositionIR> = Vec::new();
+        for index in chain.residue_start..chain.residue_end {
+            let Some(residue) = self.residues.get(index as usize) else {
+                break;
+            };
+            let key = residue
+                .label_seq_id
+                .map(Key::Label)
+                .or_else(|| {
+                    residue
+                        .author_seq_id
+                        .as_ref()
+                        .map(|id| Key::Author(id, residue.ins_code))
+                })
+                .or_else(|| {
+                    (residue.chain_idx.is_none() && residue.residue_number != i32::MIN)
+                        .then_some(Key::Legacy(residue.residue_number, residue.ins_code))
+                });
+            let next = positions.len();
+            let position = key.map_or(next, |key| *keyed.entry(key).or_insert(next));
+            if position == next {
+                positions.push(ResiduePositionIR {
+                    variant_indices: vec![index],
+                });
+            } else {
+                positions[position].variant_indices.push(index);
+            }
+        }
+        positions
+    }
+
+    /// One letter per coordinate position. Conflicting and unknown variants are `X`.
     pub fn chain_sequence(&self, chain: &ChainIR) -> String {
-        (chain.residue_start..chain.residue_end)
-            .filter_map(|i| self.residues.get(i as usize))
-            .map(|r| crate::ResidueName::from_index(r.residue_name).one_letter() as char)
+        self.chain_positions(chain)
+            .into_iter()
+            .map(|position| {
+                let mut letters = position.variant_indices.into_iter().map(|index| {
+                    crate::ResidueName::from_index(self.residues[index as usize].residue_name)
+                        .one_letter()
+                });
+                let first = letters.next().unwrap_or(b'X');
+                if letters.all(|letter| letter == first) {
+                    first as char
+                } else {
+                    'X'
+                }
+            })
             .collect()
     }
 }
@@ -247,7 +315,7 @@ impl TryFrom<&Structure> for ProteinIR {
         let mut residues = Vec::with_capacity(residue_total);
         let mut chains = Vec::with_capacity(model.chains.len());
 
-        for chain in &model.chains {
+        for (chain_idx, chain) in model.chains.iter().enumerate() {
             let residue_start = residues.len() as u32;
 
             for residue in &chain.residues {
@@ -283,6 +351,8 @@ impl TryFrom<&Structure> for ProteinIR {
                 let atom_count = atoms.x.len() as u32 - atom_offset;
                 residues.push(ResidueIR {
                     chain_id: chain.id,
+                    chain_idx: Some(chain_idx as u32),
+                    label_seq_id: residue.label_seq_id,
                     residue_name: residue.name.as_u8(),
                     comp_id: residue.comp_id,
                     residue_number: residue.seq_id.unwrap_or(i32::MIN),
@@ -302,6 +372,7 @@ impl TryFrom<&Structure> for ProteinIR {
             chains.push(ChainIR {
                 chain_id: chain.id,
                 auth_chain_id: chain.auth_id,
+                label_chain_id: chain.label_id,
                 residue_start,
                 residue_end: residues.len() as u32,
             });

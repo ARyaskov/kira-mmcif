@@ -281,6 +281,10 @@ impl StructureBuilder {
                 sort_residues(&mut chain.residues);
                 chains.push(Chain {
                     id: chain.key.id(),
+                    label_id: match chain.key {
+                        ChainKey::Label(id) => Some(id),
+                        ChainKey::Author(_) => None,
+                    },
                     auth_id: chain.auth_id,
                     residues: chain.residues,
                 });
@@ -368,6 +372,7 @@ impl ChainBuild {
                     name: record.residue_name,
                     comp_id: record.comp_id,
                     seq_id: record.seq_id,
+                    label_seq_id: record.seq_id.filter(|_| !record.use_author_key),
                     auth_seq_id: record.author_seq_id.as_ref().and_then(AuthorSeqId::numeric),
                     author_seq_id: record.author_seq_id.clone(),
                     ins_code: record.ins_code,

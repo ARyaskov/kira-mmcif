@@ -48,7 +48,7 @@ pub use formats::{
 };
 #[cfg(feature = "serde")]
 pub use ir::ProteinIrExchange;
-pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR};
+pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR, ResiduePositionIR};
 pub use metadata::{ModelCifLocalMetric, PolymerChain, PolymerObservation, PolymerPosition};
 pub use model::{
     Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model, Residue,

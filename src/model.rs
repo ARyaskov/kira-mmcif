@@ -41,6 +41,9 @@ pub struct Model {
 pub struct Chain {
     /// `_atom_site.label_asym_id`, falling back to the author ID when unavailable.
     pub id: ChainId,
+    /// Source label identifier. Author-only inputs have no label.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_id: Option<ChainId>,
     /// `_atom_site.auth_asym_id`: the chain id used by the depositor and by
     /// PyMOL, ChimeraX, DSSP and SIFTS. Falls back to [`Chain::id`] when the
     /// author ID is unavailable.
@@ -58,6 +61,9 @@ pub struct Residue {
     pub comp_id: CompId,
     /// `label_seq_id`. `None` corresponds to mmCIF `.` / `?`.
     pub seq_id: Option<i32>,
+    /// Source label position, independent of an author-number fallback.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub label_seq_id: Option<i32>,
     /// `auth_seq_id` (PDB `resSeq`), the numbering used in the literature.
     pub auth_seq_id: Option<i32>,
     /// Author identifier before numeric conversion.

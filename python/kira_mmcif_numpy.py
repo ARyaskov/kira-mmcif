@@ -9,7 +9,9 @@ import numpy as np
 
 @dataclass(frozen=True)
 class ResidueKey:
+    chain_index: int
     chain_id: str
+    label_chain_id: str | None
     label_seq_id: int | None
     author_chain_id: str
     author_seq_id: int | str | None
@@ -102,7 +104,7 @@ def _from_exchange(document):
         raise ValueError("residue ranges do not cover all atoms")
 
     keys = []
-    for chain in chains:
+    for chain_index, chain in enumerate(chains):
         start = _int(chain["residue_start"], 0, len(residues))
         end = _int(chain["residue_end"], start, len(residues))
         if start != len(keys):
@@ -110,7 +112,15 @@ def _from_exchange(document):
         for residue in residues[start:end]:
             if residue["chain_id"] != chain["chain_id"]:
                 raise ValueError("residue belongs to the wrong chain")
-            label = _int(residue["residue_number"], -(2**31), 2**31 - 1)
+            owner = residue.get("chain_idx")
+            if owner is not None and _int(owner, 0, len(chains) - 1) != chain_index:
+                raise ValueError("residue chain index does not match its range")
+            label = residue.get("label_seq_id")
+            if label is None and owner is None:
+                legacy_label = _int(residue["residue_number"], -(2**31), 2**31 - 1)
+                label = None if legacy_label == -(2**31) else legacy_label
+            elif label is not None:
+                label = _int(label, -(2**31), 2**31 - 1)
             author = residue.get("author_seq_id")
             if author is None:
                 numeric = _int(residue["auth_residue_number"], -(2**31), 2**31 - 1)
@@ -121,7 +131,7 @@ def _from_exchange(document):
             else:
                 author = _int(author, -(2**31), 2**31 - 1)
             keys.append(ResidueKey(
-                chain["chain_id"], None if label == -(2**31) else label,
+                chain_index, chain["chain_id"], chain.get("label_chain_id"), label,
                 chain["auth_chain_id"], author,
                 _code(residue["ins_code"]).strip("\0") or None, residue["comp_id"],
             ))

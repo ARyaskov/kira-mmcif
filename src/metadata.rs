@@ -364,15 +364,16 @@ impl MetadataTables {
 
         for model in &mut structure.models {
             model.chains.retain_mut(|chain| {
-                let entity = chains.get(&chain.id);
+                let entity = chain.label_id.as_ref().and_then(|label| chains.get(label));
                 let is_protein = entity.and_then(|entity| proteins.get(entity)).copied();
-                let mut chain_positions = positions.get_mut(&chain.id);
+                let mut chain_positions =
+                    chain.label_id.and_then(|label| positions.get_mut(&label));
                 if is_protein == Some(false) {
                     return false;
                 }
                 chain.residues.retain(|residue| {
                     let position = chain_positions.as_mut().and_then(|positions| {
-                        let label = residue.seq_id.or_else(|| {
+                        let label = residue.label_seq_id.or_else(|| {
                             let author = residue.author_seq_id.as_ref()?;
                             positions.iter().find_map(|(&seq, position)| {
                                 (position.author_seq_id.as_ref() == Some(author)
