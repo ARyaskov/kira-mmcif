@@ -1091,6 +1091,14 @@ fn declared_protein_sequence_includes_unobserved_positions() {
             .as_ref()
             .unwrap()
             .to_string(),
+        "12"
+    );
+    assert_eq!(
+        chain.positions[2].observations[0]
+            .author_seq_id
+            .as_ref()
+            .unwrap()
+            .to_string(),
         "A12"
     );
     assert_eq!(chain.positions[2].observed_in_models, [1]);
@@ -1549,4 +1557,41 @@ fn read_limits_include_the_gzip_tail_after_pdb_end() {
             .atom_count(),
         1
     );
+}
+
+#[test]
+fn polymer_declaration_is_stable_across_model_selection() {
+    let cif = format!(
+        "{HDR}_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_model_num\n\
+         ATOM CA ALA A 1 0 0 0 X A70 7\n\
+         ATOM CA ALA A 1 1 0 0 Y 31 3\n\
+         loop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n\
+         _pdbx_poly_seq_scheme.seq_id\n_pdbx_poly_seq_scheme.mon_id\n\
+         _pdbx_poly_seq_scheme.pdb_strand_id\n_pdbx_poly_seq_scheme.auth_seq_num\n\
+         A 1 1 ALA Z 10\n"
+    );
+    let opts = ReadOptions::strict().polymer_metadata(true);
+    for (select, observed) in [
+        (ModelSelect::First, vec![(7, "X", "A70")]),
+        (ModelSelect::Number(3), vec![(3, "Y", "31")]),
+        (ModelSelect::All, vec![(7, "X", "A70"), (3, "Y", "31")]),
+    ] {
+        let parsed = read_mmcif_from(cif.as_bytes(), &opts.clone().model(select)).unwrap();
+        let position = &parsed.polymer_chains[0].positions[0];
+        assert_eq!(position.auth_asym_id.unwrap().as_str(), "Z");
+        assert_eq!(position.author_seq_id.as_ref().unwrap().to_string(), "10");
+        assert_eq!(
+            position.observed_in_models,
+            observed.iter().map(|(num, _, _)| *num).collect::<Vec<_>>()
+        );
+        assert_eq!(position.observations.len(), observed.len());
+        for (observation, (num, chain, residue)) in position.observations.iter().zip(observed) {
+            assert_eq!(observation.model_num, num);
+            assert_eq!(observation.auth_asym_id.as_str(), chain);
+            assert_eq!(
+                observation.author_seq_id.as_ref().unwrap().to_string(),
+                residue
+            );
+        }
+    }
 }

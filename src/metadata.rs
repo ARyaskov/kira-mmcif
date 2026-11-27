@@ -21,11 +21,28 @@ pub struct PolymerPosition {
     pub label_seq_id: i32,
     /// Multiple components indicate sequence microheterogeneity.
     pub components: Vec<CompId>,
+    /// Declared author chain from `_pdbx_poly_seq_scheme`.
     pub auth_asym_id: Option<ChainId>,
+    /// Declared residue identifier, using `pdb_seq_num` when `auth_seq_num` is absent.
     pub author_seq_id: Option<AuthorSeqId>,
+    /// Declared insertion code.
     pub ins_code: Option<u8>,
     /// Serials of selected models with at least one retained atom at this position.
     pub observed_in_models: Vec<i32>,
+    /// Coordinate-derived identifiers for each retained residue and model.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub observations: Vec<PolymerObservation>,
+}
+
+/// The coordinate-derived key of a residue at a declared polymer position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PolymerObservation {
+    pub model_num: i32,
+    pub auth_asym_id: ChainId,
+    pub author_seq_id: Option<AuthorSeqId>,
+    pub ins_code: Option<u8>,
+    pub comp_id: CompId,
 }
 
 /// A per-residue value from ModelCIF `_ma_qa_metric_local`.
@@ -375,13 +392,24 @@ impl MetadataTables {
                         }
                     }
                     if let Some(position) = position {
-                        position.auth_asym_id = Some(chain.auth_id);
-                        if residue.author_seq_id.is_some() {
-                            position.author_seq_id.clone_from(&residue.author_seq_id);
-                        }
-                        position.ins_code = residue.ins_code.or(position.ins_code);
+                        let observation = PolymerObservation {
+                            model_num: model.num,
+                            auth_asym_id: chain.auth_id,
+                            author_seq_id: residue.author_seq_id.clone(),
+                            ins_code: residue.ins_code,
+                            comp_id: residue.comp_id,
+                        };
                         if position.observed_in_models.last() != Some(&model.num) {
                             position.observed_in_models.push(model.num);
+                        }
+                        if !position
+                            .observations
+                            .iter()
+                            .rev()
+                            .take_while(|item| item.model_num == model.num)
+                            .any(|item| item == &observation)
+                        {
+                            position.observations.push(observation);
                         }
                     }
                     true
@@ -409,6 +437,7 @@ fn empty_position(seq: i32) -> PolymerPosition {
         author_seq_id: None,
         ins_code: None,
         observed_in_models: Vec::new(),
+        observations: Vec::new(),
     }
 }
 

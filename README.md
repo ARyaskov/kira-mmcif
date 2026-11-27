@@ -148,8 +148,10 @@ residues represented by retained atoms.
 
 Enable `ReadOptions::polymer_metadata(true)` for the declared protein sequences
 in mmCIF or BinaryCIF. The result's `polymer_chains` maps declared positions to
-author numbering and reports which selected models have retained atoms at each
-position. Positions with missing coordinates still appear. The reader uses
+author numbering from the declared scheme and reports which selected models
+have retained atoms at each position. Each position's `observations` holds
+the coordinate-derived residue keys per model. Positions with missing
+coordinates still appear. The reader uses
 `_entity_poly_seq`, `_pdbx_poly_seq_scheme` and entity/chain declarations.
 Legacy PDB inputs have no such mapping and return an empty metadata list.
 
