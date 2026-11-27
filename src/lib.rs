@@ -26,9 +26,11 @@
 
 mod bcif;
 mod builder;
+mod ccd_parents;
 mod error;
 mod formats;
 mod ir;
+mod metadata;
 mod model;
 mod numeric;
 mod options;
@@ -44,6 +46,7 @@ pub use formats::{
     read_structure_from_bytes, read_structure_with_format, read_structure_with_options,
 };
 pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR};
+pub use metadata::{PolymerChain, PolymerPosition};
 pub use model::{
     Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
 };

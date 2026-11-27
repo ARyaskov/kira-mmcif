@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use smallvec::SmallVec;
 
 use crate::error::{MmCifError, Warning};
+use crate::metadata::MetadataTables;
 use crate::model::{
     Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
 };
@@ -44,7 +45,8 @@ pub(crate) fn accepts_atom(
         && match group {
             AtomGroup::Atom => true,
             AtomGroup::Hetatm => {
-                options.include_polymer_hetatm && polymer_position && parent.is_some()
+                options.include_polymer_hetatm
+                    && (options.polymer_metadata || (polymer_position && parent.is_some()))
             }
             AtomGroup::Other => false,
         }
@@ -231,7 +233,10 @@ impl StructureBuilder {
         pos
     }
 
-    pub(crate) fn finish(mut self) -> Result<ParsedStructure, MmCifError> {
+    pub(crate) fn finish(
+        mut self,
+        metadata: Option<MetadataTables>,
+    ) -> Result<ParsedStructure, MmCifError> {
         if let ModelSelect::Number(number) = self.opts.model
             && self.models.is_empty()
         {
@@ -266,15 +271,20 @@ impl StructureBuilder {
                 chains,
             });
         }
-        if models.iter().all(|model| model.chains.is_empty()) {
+        let mut structure = Structure { models };
+        let polymer_chains = metadata
+            .map(|tables| tables.apply_polymer_metadata(&mut structure))
+            .unwrap_or_default();
+        if structure.models.iter().all(|model| model.chains.is_empty()) {
             self.warnings.push(Warning {
                 line: None,
                 message: "no atom passed the filters".into(),
             });
         }
         Ok(ParsedStructure {
-            structure: Structure { models },
+            structure,
             warnings: self.warnings,
+            polymer_chains,
         })
     }
 }

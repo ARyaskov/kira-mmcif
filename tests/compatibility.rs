@@ -113,3 +113,17 @@ fn selected_nmr_models_match_independent_readers() {
         }
     }
 }
+
+#[test]
+fn declared_sequence_agrees_between_real_cif_and_bcif() {
+    let opts = ReadOptions::strict().polymer_metadata(true);
+    let cif = read_structure_with_options(Path::new(FIXTURES).join("1l2y.cif.gz"), &opts).unwrap();
+    let bcif =
+        read_structure_with_options(Path::new(FIXTURES).join("1l2y.bcif.gz"), &opts).unwrap();
+    assert_eq!(cif.polymer_chains, bcif.polymer_chains);
+    let chain = &cif.polymer_chains[0];
+    assert_eq!(chain.positions.len(), 20);
+    assert_eq!(chain.positions[0].components[0].as_str(), "ASN");
+    assert_eq!(chain.positions[19].components[0].as_str(), "SER");
+    assert!(chain.positions.iter().all(|p| p.observed_in_models == [1]));
+}

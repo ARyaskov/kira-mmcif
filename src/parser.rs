@@ -1,5 +1,6 @@
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
+use crate::metadata::{Category, MetadataTables, metadata_value};
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
 use crate::options::{ParsedStructure, ReadOptions};
@@ -12,9 +13,9 @@ pub(crate) fn parse_mmcif<R: BufRead>(
     reader: R,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    let opts = opts.clone();
     let mut tokenizer = Tokenizer::new(reader);
     let mut builder = StructureBuilder::new(opts.clone());
+    let mut metadata = opts.polymer_metadata.then(MetadataTables::default);
     let mut saw_atom_site = false;
     let mut saw_any_token = false;
     let mut kv_row = RowAcc::default();
@@ -63,6 +64,9 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                 if saw_atom_site {
                     break;
                 }
+                if metadata.is_some() {
+                    metadata = Some(MetadataTables::default());
+                }
             }
             Action::Loop => {
                 if kv_active {
@@ -70,7 +74,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                     kv_row = RowAcc::default();
                     kv_active = false;
                 }
-                saw_atom_site |= parse_loop(&mut tokenizer, &mut builder, &opts)?;
+                saw_atom_site |= parse_loop(&mut tokenizer, &mut builder, opts, metadata.as_mut())?;
             }
             Action::Item => {
                 // A non-looped `_atom_site.*` item block describes a single
@@ -89,7 +93,9 @@ pub(crate) fn parse_mmcif<R: BufRead>(
                         if is_atom_site_item {
                             saw_atom_site = true;
                             kv_active = true;
-                            kv_row.capture(field, value.bytes, &opts, line);
+                            kv_row.capture(field, value.bytes, opts, line);
+                        } else if let Some(tables) = metadata.as_mut() {
+                            tables.capture_pair(&tag_buf, value.bytes, value.quoted);
                         }
                     }
                 }
@@ -108,7 +114,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
         return Err(MmCifError::MissingField("_atom_site"));
     }
 
-    builder.finish()
+    builder.finish(metadata)
 }
 
 /// Returns true if the consumed loop was an `_atom_site` loop.
@@ -116,109 +122,105 @@ fn parse_loop<R: BufRead>(
     tokenizer: &mut Tokenizer<R>,
     builder: &mut StructureBuilder,
     opts: &ReadOptions,
+    mut metadata: Option<&mut MetadataTables>,
 ) -> Result<bool, MmCifError> {
-    let mut dispatch: Vec<Field> = Vec::new();
+    let mut dispatch = Vec::new();
+    let mut metadata_cols = Vec::new();
+    let mut category = None;
     let mut tag_count = 0usize;
-    let mut atom_site: Option<bool> = None;
-    let mut first_value: Option<(Vec<u8>, bool)> = None;
+    let mut atom_site = false;
+    let mut first_value = None;
 
     while let Some(token) = tokenizer.next_token()? {
-        if !token.quoted && token.bytes.first() == Some(&b'_') {
-            if atom_site.is_none() {
-                // Every tag in a CIF loop shares one category, so the first tag
-                // decides whether the loop is worth decoding at all.
-                atom_site = Some(starts_with_ci(token.bytes, b"_atom_site."));
-            }
-            if atom_site == Some(true) {
-                dispatch.push(Field::from_tag(token.bytes));
-            }
-            tag_count += 1;
-        } else {
-            first_value = Some((token.bytes.to_vec(), token.quoted));
+        if token.quoted || token.bytes.first() != Some(&b'_') {
+            first_value = Some((token.bytes.to_vec(), token.quoted, token.line));
             break;
         }
+        if tag_count == 0 {
+            atom_site = starts_with_ci(token.bytes, b"_atom_site.");
+            if metadata.is_some() {
+                category = Category::from_tag(token.bytes).map(|(category, _)| category);
+            }
+        }
+        if atom_site {
+            dispatch.push(Field::from_tag(token.bytes));
+        } else if let Some(category) = category {
+            let column = Category::from_tag(token.bytes)
+                .and_then(|(tag_category, column)| (tag_category == category).then_some(column))
+                .and_then(|name| category.column(name));
+            metadata_cols.push(column);
+        }
+        tag_count += 1;
     }
 
     if tag_count == 0 {
         return Err(MmCifError::parse_at(tokenizer.line(), "loop_ without tags"));
     }
-    let atom_site = atom_site.unwrap_or(false);
-
     if atom_site {
-        require_columns(&dispatch, tokenizer.line())?;
+        require_columns(&dispatch)?;
     }
 
-    let mut value_index = 0usize;
+    let mut value_index = 0;
     let mut row = RowAcc::default();
     let mut row_line = tokenizer.line();
-
-    if let Some((value, quoted)) = first_value.take() {
-        if !quoted && is_loop_terminator(&value) {
-            tokenizer.push_back(&value, quoted);
-            return Ok(atom_site);
-        }
-        if atom_site {
-            row.capture(dispatch[0], &value, opts, row_line);
-        }
-        value_index = 1;
-        if value_index == tag_count {
-            if atom_site {
-                row.emit(builder, Some(row_line))?;
-            }
-            row = RowAcc::default();
-            value_index = 0;
-            row_line = tokenizer.line();
-        }
-    }
+    let mut metadata_row = category.map(Category::new_row).unwrap_or_default();
+    let mut pending = first_value.as_ref();
 
     loop {
-        let mut terminator: Option<(Vec<u8>, bool)> = None;
-        match tokenizer.next_token()? {
-            None => {
-                if value_index != 0 {
-                    if opts.lenient {
-                        builder.warn(Some(tokenizer.line()), "truncated final loop row");
-                    } else {
-                        return Err(MmCifError::parse_at(
-                            tokenizer.line(),
-                            "incomplete loop row",
-                        ));
-                    }
-                }
-                break;
-            }
-            Some(token) => {
-                if value_index == 0 && !token.quoted && is_loop_terminator(token.bytes) {
-                    terminator = Some((token.bytes.to_vec(), token.quoted));
-                } else if atom_site {
-                    row.capture(dispatch[value_index], token.bytes, opts, row_line);
-                }
-            }
-        }
-
-        if let Some((bytes, quoted)) = terminator {
-            tokenizer.push_back(&bytes, quoted);
+        let token = if let Some((bytes, quoted, line)) = pending.take() {
+            Some(Token {
+                bytes,
+                quoted: *quoted,
+                line: *line,
+            })
+        } else {
+            tokenizer.next_token()?
+        };
+        let Some(token) = token else {
             break;
+        };
+        if !token.quoted && is_loop_terminator(token.bytes) {
+            let bytes = token.bytes.to_vec();
+            tokenizer.push_back(&bytes, false);
+            break;
+        }
+        if value_index == 0 {
+            row_line = token.line;
+        }
+        if atom_site {
+            row.capture(dispatch[value_index], token.bytes, opts, row_line);
+        } else if !metadata_row.is_empty()
+            && let Some(index) = metadata_cols[value_index]
+        {
+            metadata_row[index] = metadata_value(token.bytes, token.quoted);
         }
 
         value_index += 1;
         if value_index == tag_count {
             if atom_site {
                 row.emit(builder, Some(row_line))?;
+                row = RowAcc::default();
+            } else if let Some(category) = category
+                && let Some(tables) = metadata.as_deref_mut()
+            {
+                tables.push(
+                    category,
+                    std::mem::replace(&mut metadata_row, category.new_row()),
+                );
             }
-            row = RowAcc::default();
             value_index = 0;
-            row_line = tokenizer.line();
         }
     }
-
+    if value_index != 0 {
+        builder.bad_row(Some(row_line), "incomplete loop row")?;
+    }
     Ok(atom_site)
 }
 
 /// The reader needs a name, a component, coordinates, some chain id and some
 /// residue number. Everything else is optional, which lets it read the reduced
 /// `_atom_site` loops written by prediction and docking tools.
-fn require_columns(dispatch: &[Field], line: u64) -> Result<(), MmCifError> {
+fn require_columns(dispatch: &[Field]) -> Result<(), MmCifError> {
     let has = |f: Field| dispatch.contains(&f);
     if !has(Field::LabelAtomId) {
         return Err(MmCifError::MissingField("_atom_site.label_atom_id"));
@@ -239,7 +241,6 @@ fn require_columns(dispatch: &[Field], line: u64) -> Result<(), MmCifError> {
         return Err(MmCifError::MissingField("_atom_site.label_asym_id"));
     }
     if !has(Field::LabelSeqId) && !has(Field::AuthSeqId) {
-        let _ = line;
         return Err(MmCifError::MissingField("_atom_site.label_seq_id"));
     }
     Ok(())
@@ -395,7 +396,9 @@ impl RowAcc {
                 self.filtered |= self.group == AtomGroup::Other
                     || (self.group == AtomGroup::Hetatm
                         && (!opts.include_polymer_hetatm
-                            || (self.comp_seen && self.parent.is_none())));
+                            || (self.comp_seen
+                                && self.parent.is_none()
+                                && !opts.polymer_metadata)));
             }
             Field::LabelAtomId => match AtomName::from_label_atom_id_bytes(token) {
                 Some(name) if opts.atoms.accepts(name) => self.name = Some(name),
@@ -405,7 +408,9 @@ impl RowAcc {
                 self.comp_seen = true;
                 self.comp = CompId::truncating(token);
                 self.parent = standard_parent_bytes(token);
-                self.filtered |= self.group == AtomGroup::Hetatm && self.parent.is_none();
+                self.filtered |= self.group == AtomGroup::Hetatm
+                    && self.parent.is_none()
+                    && !opts.polymer_metadata;
             }
             Field::LabelAsymId => match ChainId::from_bytes(token) {
                 Some(id) => {
@@ -588,6 +593,7 @@ impl RowAcc {
 struct Token<'a> {
     bytes: &'a [u8],
     quoted: bool,
+    line: u64,
 }
 
 type ScanFn = unsafe fn(&[u8], usize) -> usize;
@@ -641,6 +647,7 @@ impl<R: BufRead> Tokenizer<R> {
             return Ok(Some(Token {
                 bytes: &self.pushback,
                 quoted: self.pushback_quoted,
+                line: self.line_no,
             }));
         }
 
@@ -696,6 +703,7 @@ impl<R: BufRead> Tokenizer<R> {
                     return Ok(Some(Token {
                         bytes: &self.scratch,
                         quoted: true,
+                        line: self.line_no,
                     }));
                 }
                 continue;
@@ -730,6 +738,7 @@ impl<R: BufRead> Tokenizer<R> {
                         return Ok(Some(Token {
                             bytes: &self.line[body_start..token_end],
                             quoted: true,
+                            line: self.line_no,
                         }));
                     }
                 }
@@ -748,6 +757,7 @@ impl<R: BufRead> Tokenizer<R> {
         Ok(Some(Token {
             bytes: &self.line[pos..end],
             quoted: false,
+            line: self.line_no,
         }))
     }
 }

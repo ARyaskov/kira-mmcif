@@ -1,0 +1,314 @@
+//! Selected dictionary categories consumed only when requested.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::model::{AuthorSeqId, ChainId, CompId, Structure};
+use crate::residues::standard_parent_bytes;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PolymerChain {
+    pub chain_id: ChainId,
+    pub entity_id: String,
+    pub positions: Vec<PolymerPosition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PolymerPosition {
+    pub label_seq_id: i32,
+    /// Multiple components indicate sequence microheterogeneity.
+    pub components: Vec<CompId>,
+    pub auth_asym_id: Option<ChainId>,
+    pub author_seq_id: Option<AuthorSeqId>,
+    pub ins_code: Option<u8>,
+    /// Serials of selected models with at least one retained atom at this position.
+    pub observed_in_models: Vec<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Category {
+    Entity,
+    EntityPoly,
+    EntityPolySeq,
+    StructAsym,
+    PolySeqScheme,
+}
+
+impl Category {
+    const ALL: [Self; 5] = [
+        Self::Entity,
+        Self::EntityPoly,
+        Self::EntityPolySeq,
+        Self::StructAsym,
+        Self::PolySeqScheme,
+    ];
+
+    pub(crate) fn find(name: &[u8]) -> Option<Self> {
+        let name = name.trim_prefix(b"_");
+        Self::ALL
+            .into_iter()
+            .find(|category| name.eq_ignore_ascii_case(category.name()))
+    }
+
+    pub(crate) fn from_tag(tag: &[u8]) -> Option<(Self, &[u8])> {
+        let dot = tag.iter().position(|byte| *byte == b'.')?;
+        Self::find(&tag[..dot]).map(|category| (category, &tag[dot + 1..]))
+    }
+
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Entity => b"entity",
+            Self::EntityPoly => b"entity_poly",
+            Self::EntityPolySeq => b"entity_poly_seq",
+            Self::StructAsym => b"struct_asym",
+            Self::PolySeqScheme => b"pdbx_poly_seq_scheme",
+        }
+    }
+
+    fn columns(self) -> &'static [&'static [u8]] {
+        match self {
+            Self::Entity => &[b"id", b"type"],
+            Self::EntityPoly => &[b"entity_id", b"type"],
+            Self::EntityPolySeq => &[b"entity_id", b"num", b"mon_id"],
+            Self::StructAsym => &[b"id", b"entity_id"],
+            Self::PolySeqScheme => &[
+                b"asym_id",
+                b"entity_id",
+                b"seq_id",
+                b"mon_id",
+                b"pdb_strand_id",
+                b"auth_seq_num",
+                b"pdb_seq_num",
+                b"pdb_ins_code",
+            ],
+        }
+    }
+
+    pub(crate) fn column(self, name: &[u8]) -> Option<usize> {
+        self.columns()
+            .iter()
+            .position(|column| name.eq_ignore_ascii_case(column))
+    }
+
+    pub(crate) fn new_row(self) -> MetadataRow {
+        Vec::from_fn(self.columns().len(), |_| None)
+    }
+}
+
+pub(crate) type MetadataRow = Vec<Option<String>>;
+
+pub(crate) fn metadata_value(bytes: &[u8], quoted: bool) -> Option<String> {
+    if bytes.is_empty() || (!quoted && crate::numeric::is_null(bytes)) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+#[derive(Default)]
+struct Table {
+    rows: Vec<MetadataRow>,
+    single_row: MetadataRow,
+}
+
+#[derive(Default)]
+pub(crate) struct MetadataTables([Table; Category::ALL.len()]);
+
+impl MetadataTables {
+    pub(crate) fn push(&mut self, category: Category, row: MetadataRow) {
+        self.0[category as usize].rows.push(row);
+    }
+
+    pub(crate) fn capture_pair(&mut self, tag: &[u8], value: &[u8], quoted: bool) {
+        if let Some((category, column)) = Category::from_tag(tag)
+            && let Some(index) = category.column(column)
+        {
+            let row = &mut self.0[category as usize].single_row;
+            if row.is_empty() {
+                *row = category.new_row();
+            }
+            row[index] = metadata_value(value, quoted);
+        }
+    }
+
+    fn rows(&self, category: Category) -> impl Iterator<Item = &MetadataRow> {
+        let table = &self.0[category as usize];
+        table
+            .rows
+            .iter()
+            .chain(Some(&table.single_row).filter(|row| !row.is_empty()))
+    }
+
+    pub(crate) fn apply_polymer_metadata(&self, structure: &mut Structure) -> Vec<PolymerChain> {
+        let mut proteins = HashMap::new();
+        for row in self.rows(Category::Entity) {
+            if let [Some(entity), Some(kind)] = row.as_slice()
+                && !kind.eq_ignore_ascii_case("polymer")
+            {
+                proteins.insert(entity.as_str(), false);
+            }
+        }
+        for row in self.rows(Category::EntityPoly) {
+            if let [Some(entity), Some(kind)] = row.as_slice() {
+                proteins.insert(entity.as_str(), kind.starts_with("polypeptide("));
+            }
+        }
+
+        let mut sequences = HashMap::<&str, BTreeMap<i32, Vec<CompId>>>::new();
+        for row in self.rows(Category::EntityPolySeq) {
+            if let [Some(entity), Some(number), Some(component)] = row.as_slice()
+                && let (Ok(number), Some(component)) = (
+                    number.parse::<i32>(),
+                    CompId::from_bytes(component.as_bytes()),
+                )
+            {
+                push_component(
+                    sequences
+                        .entry(entity)
+                        .or_default()
+                        .entry(number)
+                        .or_default(),
+                    component,
+                );
+            }
+        }
+
+        let mut chains = BTreeMap::new();
+        for row in self.rows(Category::StructAsym) {
+            if let [Some(chain), Some(entity)] = row.as_slice()
+                && let Some(chain) = ChainId::from_label_asym_id(chain)
+            {
+                chains.insert(chain, entity.as_str());
+            }
+        }
+        let mut positions = BTreeMap::<ChainId, BTreeMap<i32, PolymerPosition>>::new();
+        for row in self.rows(Category::PolySeqScheme) {
+            let [
+                Some(chain),
+                Some(entity),
+                Some(seq),
+                component,
+                strand,
+                author,
+                pdb,
+                insertion,
+            ] = row.as_slice()
+            else {
+                continue;
+            };
+            let (Some(chain), Ok(seq)) = (ChainId::from_label_asym_id(chain), seq.parse::<i32>())
+            else {
+                continue;
+            };
+            chains.entry(chain).or_insert(entity);
+            let position = positions
+                .entry(chain)
+                .or_default()
+                .entry(seq)
+                .or_insert_with(|| empty_position(seq));
+            if let Some(component) = component
+                .as_ref()
+                .and_then(|value| CompId::from_bytes(value.as_bytes()))
+            {
+                push_component(&mut position.components, component);
+            }
+            position.auth_asym_id = strand.as_deref().and_then(ChainId::from_label_asym_id);
+            position.author_seq_id = author
+                .as_ref()
+                .or(pdb.as_ref())
+                .and_then(|value| AuthorSeqId::from_bytes(value.as_bytes()));
+            position.ins_code = insertion
+                .as_ref()
+                .and_then(|value| value.as_bytes().first().copied());
+        }
+
+        for (&chain, &entity) in &chains {
+            if proteins.get(entity) == Some(&false) {
+                positions.remove(&chain);
+                continue;
+            }
+            if let Some(sequence) = sequences.get(entity) {
+                let chain_positions = positions.entry(chain).or_default();
+                for (&seq, components) in sequence {
+                    let position = chain_positions
+                        .entry(seq)
+                        .or_insert_with(|| empty_position(seq));
+                    for &component in components {
+                        push_component(&mut position.components, component);
+                    }
+                }
+            }
+        }
+
+        for model in &mut structure.models {
+            model.chains.retain_mut(|chain| {
+                let entity = chains.get(&chain.id);
+                let is_protein = entity.and_then(|entity| proteins.get(entity)).copied();
+                let mut chain_positions = positions.get_mut(&chain.id);
+                if is_protein == Some(false) {
+                    return false;
+                }
+                chain.residues.retain(|residue| {
+                    let position = chain_positions.as_mut().and_then(|positions| {
+                        let label = residue.seq_id.or_else(|| {
+                            let author = residue.author_seq_id.as_ref()?;
+                            positions.iter().find_map(|(&seq, position)| {
+                                (position.author_seq_id.as_ref() == Some(author)
+                                    && position.ins_code == residue.ins_code
+                                    && position.components.contains(&residue.comp_id))
+                                .then_some(seq)
+                            })
+                        })?;
+                        positions.get_mut(&label)
+                    });
+                    if residue.het && position.is_none() {
+                        let inferred_polymer = residue.seq_id.is_some()
+                            && (is_protein == Some(true)
+                                || standard_parent_bytes(residue.comp_id.as_bytes()).is_some());
+                        if !inferred_polymer {
+                            return false;
+                        }
+                    }
+                    if let Some(position) = position {
+                        position.auth_asym_id = Some(chain.auth_id);
+                        if residue.author_seq_id.is_some() {
+                            position.author_seq_id.clone_from(&residue.author_seq_id);
+                        }
+                        position.ins_code = residue.ins_code.or(position.ins_code);
+                        if position.observed_in_models.last() != Some(&model.num) {
+                            position.observed_in_models.push(model.num);
+                        }
+                    }
+                    true
+                });
+                !chain.residues.is_empty()
+            });
+        }
+
+        positions
+            .into_iter()
+            .map(|(chain_id, positions)| PolymerChain {
+                chain_id,
+                entity_id: chains[&chain_id].into(),
+                positions: positions.into_values().collect(),
+            })
+            .collect()
+    }
+}
+
+fn empty_position(seq: i32) -> PolymerPosition {
+    PolymerPosition {
+        label_seq_id: seq,
+        components: Vec::new(),
+        auth_asym_id: None,
+        author_seq_id: None,
+        ins_code: None,
+        observed_in_models: Vec::new(),
+    }
+}
+
+fn push_component(components: &mut Vec<CompId>, component: CompId) {
+    if !components.contains(&component) {
+        components.push(component);
+    }
+}

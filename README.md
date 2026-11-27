@@ -7,7 +7,7 @@ gemmi-inspired API with a deterministic, protein-oriented data contract.
 Scope (by design):
 
 - Reads mmCIF (STAR/CIF), BinaryCIF and PDB (`.pdb`, `.ent`), gzipped or not.
-- Extracts coordinates from `_atom_site` only.
+- Extracts coordinates from `_atom_site` and optionally reads declared protein sequences.
 - Keeps backbone atoms; `CB` and `OXT` are available on request.
 - Ignores symmetry, assemblies, validation, secondary structure and other
   metadata.
@@ -140,7 +140,19 @@ pub struct AtomSoA {
 `auth_residue_number`, `author_seq_id`, `ins_code`, `het`, `atom_offset`, `atom_count` and the
 `has_n` / `has_ca` / `has_c` / `has_o` flags. `ChainIR` carries `chain_id`,
 `auth_chain_id` and the half-open range `[residue_start, residue_end)`.
-`ProteinIR::try_from` requires exactly one model.
+`ProteinIR::try_from` requires exactly one model. Its `chain_sequence` lists
+residues represented by retained atoms.
+
+Enable `ReadOptions::polymer_metadata(true)` for the declared protein sequences
+in mmCIF or BinaryCIF. The result's `polymer_chains` maps declared positions to
+author numbering and reports which selected models have retained atoms at each
+position. Positions with missing coordinates still appear. The reader uses
+`_entity_poly_seq`, `_pdbx_poly_seq_scheme` and entity/chain declarations.
+Legacy PDB inputs have no such mapping and return an empty metadata list.
+
+Modified peptide parents come from a fixed [wwPDB CCD snapshot](src/ccd_parents.rs).
+Run `python3 scripts/update_ccd_parents.py components.cif.gz src/ccd_parents.rs` to
+regenerate the compact parent lookup and record the source checksum.
 
 ## Reading rules
 
@@ -158,7 +170,8 @@ Filtering:
 - `ATOM` rows are kept. `HETATM` rows are kept when they belong to a polymer,
   that is when `label_seq_id` is numeric and the component has a standard
   parent. This keeps `MSE`, `SEP`, `TPO`, `PTR`, `HYP`, `KCX` and around
-  a hundred others in the chain, and still drops waters, ions and ligands.
+  hundreds of other CCD components in the chain. With polymer metadata enabled,
+  declared protein positions can retain unknown modified components as `UNK`.
 - By default the first model with coordinate records is selected before atom
   filtering, even when it ends up empty. Use `ModelSelect::All` to keep all
   models or `ModelSelect::Number` to select a serial. A missing requested serial

@@ -32,7 +32,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
     mut reader: R,
     opts: &ReadOptions,
 ) -> Result<ParsedStructure, MmCifError> {
-    let opts = opts.clone();
+    let mut opts = opts.clone();
+    opts.polymer_metadata = false;
     let mut builder = StructureBuilder::new(opts.clone());
     let mut line = Vec::with_capacity(128);
     let mut line_no = 0u64;
@@ -167,7 +168,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
         return Err(MmCifError::MissingField("ATOM/HETATM"));
     }
 
-    builder.finish()
+    builder.finish(None)
 }
 
 #[inline]

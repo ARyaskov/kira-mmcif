@@ -7,6 +7,7 @@
 
 use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
+use crate::metadata::{Category, MetadataTables, metadata_value};
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
 use crate::options::{ParsedStructure, ReadOptions};
@@ -34,19 +35,17 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
             .ok_or_else(|| MmCifError::parse("BinaryCIF: missing dataBlocks"))?,
         "BinaryCIF.dataBlocks",
     )?;
-    let atom_site = data_blocks
+    let (categories, atom_site) = data_blocks
         .iter()
         .filter_map(|block| get_key(block, "categories"))
         .filter_map(|categories| as_array(categories, "DataBlock.categories").ok())
-        .flatten()
-        .find(|category| {
-            get_key(category, "name")
-                .and_then(MpValue::as_str)
-                .is_some_and(|name| {
-                    name.strip_prefix('_')
-                        .unwrap_or(name)
-                        .eq_ignore_ascii_case("atom_site")
-                })
+        .find_map(|categories| {
+            let atom_site = categories.iter().find(|category| {
+                get_key(category, "name")
+                    .and_then(MpValue::as_str)
+                    .is_some_and(|name| name.trim_prefix('_').eq_ignore_ascii_case("atom_site"))
+            })?;
+            Some((categories, atom_site))
         })
         .ok_or(MmCifError::MissingField("_atom_site"))?;
 
@@ -103,13 +102,66 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
     }
 
     decoded.validate_required()?;
-    build(&decoded, row_count, opts)
+    let metadata = opts
+        .polymer_metadata
+        .then(|| decode_metadata(categories))
+        .transpose()?;
+    build(&decoded, row_count, opts, metadata)
+}
+
+fn decode_metadata(categories: &[MpValue<'_>]) -> Result<MetadataTables, MmCifError> {
+    let mut tables = MetadataTables::default();
+    for raw in categories {
+        let Some(category) = get_key(raw, "name")
+            .and_then(MpValue::as_str)
+            .and_then(|name| Category::find(name.as_bytes()))
+        else {
+            continue;
+        };
+        let count = get_key(raw, "rowCount")
+            .and_then(MpValue::as_usize)
+            .ok_or_else(|| MmCifError::parse("BinaryCIF: metadata rowCount is missing"))?;
+        if count > MAX_DECODED_ELEMENTS {
+            return Err(MmCifError::ResourceLimit(
+                "BinaryCIF: metadata rowCount too large",
+            ));
+        }
+        let columns = get_key(raw, "columns")
+            .ok_or_else(|| MmCifError::parse("BinaryCIF: metadata columns are missing"))?;
+        let mut decoded = Vec::new();
+        for column in as_array(columns, "metadata.columns")? {
+            if let Some(index) = get_key(column, "name")
+                .and_then(MpValue::as_str)
+                .and_then(|name| category.column(name.as_bytes()))
+            {
+                decoded.push((index, decode_column(column, count)?));
+            }
+        }
+        let columns = decoded
+            .iter()
+            .map(|(index, data)| {
+                Ok((
+                    *index,
+                    map_column(data, None, |value| metadata_value(value.as_bytes(), false))?,
+                ))
+            })
+            .collect::<Result<Vec<_>, MmCifError>>()?;
+        for row in 0..count {
+            let mut values = category.new_row();
+            for (index, column) in &columns {
+                values[*index] = column.get(row);
+            }
+            tables.push(category, values);
+        }
+    }
+    Ok(tables)
 }
 
 fn build(
     decoded: &AtomSiteColumns,
     row_count: usize,
     opts: ReadOptions,
+    metadata: Option<MetadataTables>,
 ) -> Result<ParsedStructure, MmCifError> {
     let mut builder = StructureBuilder::new(opts.clone());
 
@@ -250,7 +302,7 @@ fn build(
         });
     }
 
-    builder.finish()
+    builder.finish(metadata)
 }
 
 #[derive(Clone, Copy)]

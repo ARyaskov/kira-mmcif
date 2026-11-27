@@ -1043,3 +1043,58 @@ fn alternate_location_selection_is_residue_wide_when_requested() {
         assert_eq!(ir.atoms.altloc, alternates);
     }
 }
+
+#[test]
+fn declared_protein_sequence_includes_unobserved_positions() {
+    let cif = format!(
+        "data_header\n_entity_poly.entity_id 1\n_entity_poly.type 'polyribonucleotide'\n\
+         {HDR}_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n\
+         ATOM CA ALA A 1 0 0 0 Z 10\n\
+         HETATM CA ZZZZZ A 3 1 0 0 Z A12\n\
+         ATOM N HOH B . 2 0 0 Z 99\n\
+         _entity_poly.entity_id 1\n_entity_poly.type 'polypeptide(L)'\n\
+         loop_\n_entity.id\n_entity.type\n1 polymer\n2 non-polymer\n\
+         loop_\n_struct_asym.id\n_struct_asym.entity_id\nA 1\nB 2\n\
+         loop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n\
+         1 1 ALA\n1 2 GLY\n1 3 ZZZZZ\n\
+         loop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n\
+         _pdbx_poly_seq_scheme.seq_id\n_pdbx_poly_seq_scheme.mon_id\n\
+         _pdbx_poly_seq_scheme.pdb_strand_id\n_pdbx_poly_seq_scheme.pdb_seq_num\n\
+         A 1 1 ALA Z 10\nA 1 2 GLY Z 11\nA 1 3 ZZZZZ Z 12\n"
+    );
+    let parsed = read_mmcif_from(
+        cif.as_bytes(),
+        &ReadOptions::strict().polymer_metadata(true),
+    )
+    .unwrap();
+    let model = &parsed.structure.models[0];
+    assert_eq!(model.chains.len(), 1);
+    assert_eq!(model.chains[0].residues.len(), 2);
+    assert_eq!(model.chains[0].residues[1].name, ResidueName::UNK);
+    assert_eq!(parsed.polymer_chains.len(), 1);
+    let chain = &parsed.polymer_chains[0];
+    assert_eq!(chain.positions.len(), 3);
+    assert_eq!(chain.positions[0].observed_in_models, [1]);
+    assert!(chain.positions[1].observed_in_models.is_empty());
+    assert_eq!(chain.positions[1].components[0].as_str(), "GLY");
+    assert_eq!(
+        chain.positions[1]
+            .author_seq_id
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "11"
+    );
+    assert_eq!(
+        chain.positions[2]
+            .author_seq_id
+            .as_ref()
+            .unwrap()
+            .to_string(),
+        "A12"
+    );
+    assert_eq!(chain.positions[2].observed_in_models, [1]);
+    let default = read_mmcif_from(cif.as_bytes(), &ReadOptions::default()).unwrap();
+    assert!(default.polymer_chains.is_empty());
+    assert_eq!(default.structure.atom_count(), 2);
+}

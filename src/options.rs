@@ -1,3 +1,4 @@
+use crate::metadata::PolymerChain;
 use crate::model::{AtomName, Structure};
 
 /// Which model(s) to keep when the input contains more than one.
@@ -83,6 +84,8 @@ pub struct ReadOptions {
     /// When `false`, modified components become [`crate::ResidueName::UNK`].
     /// Defaults to `true`.
     pub map_modified_residues: bool,
+    /// Read declared protein sequences and residue mappings from mmCIF/BinaryCIF.
+    pub polymer_metadata: bool,
     /// Cap on collected warnings. Further problems are still handled, just not
     /// recorded. Defaults to 256.
     pub max_warnings: usize,
@@ -97,6 +100,7 @@ impl Default for ReadOptions {
             altloc: AltlocSelect::FirstAtom,
             include_polymer_hetatm: true,
             map_modified_residues: true,
+            polymer_metadata: false,
             max_warnings: 256,
         }
     }
@@ -136,6 +140,11 @@ impl ReadOptions {
         self
     }
 
+    pub fn polymer_metadata(mut self, value: bool) -> Self {
+        self.polymer_metadata = value;
+        self
+    }
+
     pub fn map_modified_residues(mut self, value: bool) -> Self {
         self.map_modified_residues = value;
         self
@@ -147,6 +156,7 @@ impl ReadOptions {
 pub struct ParsedStructure {
     pub structure: Structure,
     pub warnings: Vec<crate::error::Warning>,
+    pub polymer_chains: Vec<PolymerChain>,
 }
 
 impl ParsedStructure {
