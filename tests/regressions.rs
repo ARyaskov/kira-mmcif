@@ -1007,3 +1007,39 @@ fn gzip_stream_detects_content_and_validates_trailer_after_first_block() {
         Err(MmCifError::Io(_))
     ));
 }
+
+#[test]
+fn alternate_location_selection_is_residue_wide_when_requested() {
+    use kira_mmcif::{AltlocSelect, ProteinIR};
+    let cif = format!(
+        "{HDR}_atom_site.label_alt_id\n_atom_site.occupancy\n\
+        ATOM N ALA A 1 1 0 0 A .2\n\
+        ATOM CA ALA A 1 2 0 0 B .8\n\
+        ATOM CA ALA A 1 3 0 0 A .2\n\
+        ATOM N ALA A 1 4 0 0 B .8\n\
+        ATOM O ALA A 1 5 0 0 . 1\n"
+    );
+    for (policy, coordinates, alternates) in [
+        (
+            AltlocSelect::FirstAtom,
+            [1., 2., 5.],
+            [Some(b'A'), Some(b'B'), None],
+        ),
+        (
+            AltlocSelect::FirstResidue,
+            [1., 3., 5.],
+            [Some(b'A'), Some(b'A'), None],
+        ),
+        (
+            AltlocSelect::HighestOccupancy,
+            [2., 4., 5.],
+            [Some(b'B'), Some(b'B'), None],
+        ),
+    ] {
+        let parsed =
+            read_mmcif_from(cif.as_bytes(), &ReadOptions::strict().altloc(policy)).unwrap();
+        let ir = ProteinIR::try_from(&parsed.structure).unwrap();
+        assert_eq!(ir.atoms.x, coordinates);
+        assert_eq!(ir.atoms.altloc, alternates);
+    }
+}

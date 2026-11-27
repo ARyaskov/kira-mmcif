@@ -130,6 +130,7 @@ pub struct AtomSoA {
     pub z: Vec<f32>,
     pub residue_idx: Vec<u32>,
     pub atom_kind: Vec<u8>,
+    pub altloc: Vec<Option<u8>>,
     pub b_factor: Vec<f32>,
     pub occupancy: Vec<f32>,
 }
@@ -162,8 +163,11 @@ Filtering:
   filtering, even when it ends up empty. Use `ModelSelect::All` to keep all
   models or `ModelSelect::Number` to select a serial. A missing requested serial
   returns `ModelNotFound`.
-- Alternate locations: the first conformer of each atom within a residue wins.
-  A residue modelled only in conformer `B` survives instead of disappearing.
+- `AltlocSelect::FirstAtom` keeps the first row for each atom name by default.
+  Use `ReadOptions::altloc` with `FirstResidue` for a single consistent conformer,
+  or `HighestOccupancy` to choose by the sum of occupancies over the selected
+  atom set. Both modes keep atoms shared by all conformers. The selected
+  alternate identifier is available in both `Structure` and `ProteinIR`.
 - Only atoms in the selected `AtomSet` are kept.
 - Component and atom names are matched case-sensitively, as gemmi does.
 

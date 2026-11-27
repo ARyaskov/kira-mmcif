@@ -19,6 +19,9 @@ pub struct AtomSoA {
     pub residue_idx: Vec<u32>,
     /// `N=0, CA=1, C=2, O=3, CB=4, OXT=5`; see [`AtomName::as_u8`].
     pub atom_kind: Vec<u8>,
+    /// Selected alternate location for each atom. Old serialized records omit it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub altloc: Vec<Option<u8>>,
     /// `B_iso_or_equiv`, which is where predictors write pLDDT.
     pub b_factor: Vec<f32>,
     pub occupancy: Vec<f32>,
@@ -107,6 +110,7 @@ impl TryFrom<&Structure> for ProteinIR {
             z: Vec::with_capacity(atom_total),
             residue_idx: Vec::with_capacity(atom_total),
             atom_kind: Vec::with_capacity(atom_total),
+            altloc: Vec::with_capacity(atom_total),
             b_factor: Vec::with_capacity(atom_total),
             occupancy: Vec::with_capacity(atom_total),
         };
@@ -129,6 +133,7 @@ impl TryFrom<&Structure> for ProteinIR {
                     atoms.z.push(atom.z);
                     atoms.residue_idx.push(residues.len() as u32);
                     atoms.atom_kind.push(atom.name.as_u8());
+                    atoms.altloc.push(atom.altloc);
                     atoms.b_factor.push(atom.b_factor);
                     atoms.occupancy.push(atom.occupancy);
 

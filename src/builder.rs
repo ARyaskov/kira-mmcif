@@ -12,7 +12,7 @@ use crate::error::{MmCifError, Warning};
 use crate::model::{
     Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
 };
-use crate::options::{ModelSelect, ParsedStructure, ReadOptions};
+use crate::options::{AltlocSelect, ModelSelect, ParsedStructure, ReadOptions};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AtomGroup {
@@ -190,11 +190,10 @@ impl StructureBuilder {
         let res_pos = chain.residue_pos(key, &record);
         let residue = &mut chain.residues[res_pos as usize];
 
-        // Alternate locations: the first conformer of a given atom wins. When a
-        // residue is only modelled in conformer B or C, that conformer is kept
-        // rather than dropping the residue, which is what a hard `altloc in
-        // {., A}` filter does.
-        if residue.atoms.iter().any(|a| a.name == record.name) {
+        if residue.atoms.iter().any(|atom| {
+            atom.name == record.name
+                && (self.opts.altloc == AltlocSelect::FirstAtom || atom.altloc == record.altloc)
+        }) {
             return;
         }
         residue.atoms.push(Atom {
@@ -250,6 +249,11 @@ impl StructureBuilder {
         for model in self.models {
             let mut chains = Vec::with_capacity(model.chains.len());
             for mut chain in model.chains {
+                if self.opts.altloc != AltlocSelect::FirstAtom {
+                    for residue in &mut chain.residues {
+                        select_altloc(&mut residue.atoms, self.opts.altloc);
+                    }
+                }
                 sort_residues(&mut chain.residues);
                 chains.push(Chain {
                     id: chain.id,
@@ -335,6 +339,42 @@ impl ChainBuild {
         self.last_pos = pos;
         pos
     }
+}
+
+fn select_altloc(atoms: &mut SmallVec<[Atom; 4]>, policy: AltlocSelect) {
+    let Some(first) = atoms.iter().find_map(|atom| atom.altloc) else {
+        return;
+    };
+    let chosen = if policy == AltlocSelect::HighestOccupancy {
+        let mut totals: SmallVec<[(u8, f64); 2]> = SmallVec::new();
+        for atom in atoms.iter() {
+            if let Some(id) = atom.altloc {
+                let occupancy = f64::from(atom.occupancy);
+                if let Some((_, total)) = totals.iter_mut().find(|(alternate, _)| *alternate == id)
+                {
+                    *total += occupancy;
+                } else {
+                    totals.push((id, occupancy));
+                }
+            }
+        }
+        totals
+            .into_iter()
+            .max_by(|(left_id, left), (right_id, right)| {
+                left.total_cmp(right).then_with(|| right_id.cmp(left_id))
+            })
+            .map_or(first, |(id, _)| id)
+    } else {
+        first
+    };
+    let common_names = atoms
+        .iter()
+        .filter(|atom| atom.altloc.is_none())
+        .fold(0u8, |bits, atom| bits | (1 << atom.name.as_u8()));
+    atoms.retain(|atom| {
+        atom.altloc.is_none()
+            || (atom.altloc == Some(chosen) && common_names & (1 << atom.name.as_u8()) == 0)
+    });
 }
 
 /// Orders residues by `label_seq_id` then insertion code, leaving residues

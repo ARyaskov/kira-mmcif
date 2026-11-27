@@ -44,6 +44,19 @@ impl AtomSet {
     }
 }
 
+/// How to select alternate atom locations within one residue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AltlocSelect {
+    /// Keep the first occurrence of each atom name, preserving the legacy behavior.
+    #[default]
+    FirstAtom,
+    /// Keep common atoms and the first alternate identifier among retained atoms.
+    FirstResidue,
+    /// Keep common atoms and the alternate with the largest sum of retained
+    /// occupancies. Ties select the lowest alternate identifier.
+    HighestOccupancy,
+}
+
 /// Reader configuration.
 ///
 /// `#[non_exhaustive]`: construct with [`ReadOptions::default`] or
@@ -59,6 +72,8 @@ pub struct ReadOptions {
     pub model: ModelSelect,
     /// Which atoms to keep. Defaults to [`AtomSet::Backbone`].
     pub atoms: AtomSet,
+    /// Alternate location selection. Defaults to the legacy per-atom rule.
+    pub altloc: AltlocSelect,
     /// Keep `HETATM` rows that belong to a polymer (numeric `label_seq_id` and
     /// a component id with a standard parent, e.g. `MSE`, `SEP`, `PTR`).
     /// Defaults to `true`; without it every selenomethionine or phosphorylated
@@ -79,6 +94,7 @@ impl Default for ReadOptions {
             lenient: true,
             model: ModelSelect::First,
             atoms: AtomSet::Backbone,
+            altloc: AltlocSelect::FirstAtom,
             include_polymer_hetatm: true,
             map_modified_residues: true,
             max_warnings: 256,
@@ -107,6 +123,11 @@ impl ReadOptions {
 
     pub fn atoms(mut self, value: AtomSet) -> Self {
         self.atoms = value;
+        self
+    }
+
+    pub fn altloc(mut self, value: AltlocSelect) -> Self {
+        self.altloc = value;
         self
     }
 
