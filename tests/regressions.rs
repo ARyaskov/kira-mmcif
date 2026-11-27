@@ -1353,3 +1353,38 @@ fn binary_cif_integer_columns_validate_fractional_overflow_and_missing_values() 
         ));
     }
 }
+
+#[test]
+fn pdb_end_stops_the_entry_without_confusing_endmdl() {
+    let first = pdb_atom(
+        "ATOM", 1, "N", ' ', "ALA", 'A', "1", ' ', 1., 0., 0., 1., 0.,
+    );
+    let second = pdb_atom(
+        "ATOM", 1, "CA", ' ', "ALA", 'A', "1", ' ', 2., 0., 0., 1., 0.,
+    );
+    let trailing = pdb_atom(
+        "ATOM", 2, "C", ' ', "ALA", 'A', "1", ' ', 3., 0., 0., 1., 0.,
+    );
+    let pdb = format!(
+        "MODEL        1\n{first}ENDMDL\nMODEL        2\n{second}ENDMDL\nEND   \nMODEL        1\n{trailing}"
+    );
+    let parsed = read_structure_from_bytes(
+        pdb.as_bytes(),
+        &ReadOptions::strict().model(ModelSelect::All),
+    )
+    .unwrap();
+    assert_eq!(parsed.structure.atom_count(), 2);
+    assert_eq!(
+        parsed
+            .structure
+            .models
+            .iter()
+            .map(|model| model.num)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        parsed.structure.models[0].chains[0].residues[0].atoms[0].name,
+        AtomName::N
+    );
+}

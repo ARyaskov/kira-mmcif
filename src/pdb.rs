@@ -52,6 +52,13 @@ pub(crate) fn parse_pdb<R: BufRead>(
             continue;
         }
         saw_any = true;
+        // The record name occupies columns 1–6. ENDMDL is a separate record.
+        if record[..record.len().min(6)]
+            .trim_ascii_end()
+            .eq_ignore_ascii_case(b"END")
+        {
+            break;
+        }
 
         if record.len() >= 5 && record[..5].eq_ignore_ascii_case(b"MODEL") {
             model_num = field(record, (10, 14))
