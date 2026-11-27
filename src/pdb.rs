@@ -120,7 +120,10 @@ pub(crate) fn parse_pdb<R: BufRead>(
 
         // Residue numbers above 9999 are written in hybrid-36 by CCTBX, phenix
         // and OpenMM.
-        let seq_id = parse_hybrid36(&record[RES_SEQ.0..RES_SEQ.1], 4);
+        let Some(seq_id) = parse_hybrid36(&record[RES_SEQ.0..RES_SEQ.1], 4) else {
+            builder.bad_row(Some(line_no), "invalid PDB residue number")?;
+            continue;
+        };
 
         let ins_code = match record.get(I_CODE).copied() {
             Some(c) if c != b' ' && c != b'.' && c != b'?' => Some(c),
@@ -149,24 +152,27 @@ pub(crate) fn parse_pdb<R: BufRead>(
             ResidueName::from_label_comp_id_bytes(comp_bytes)
         };
 
-        builder.push(AtomRecord {
-            label_asym_id: ChainId::EMPTY,
-            auth_asym_id: chain_id,
-            comp_id,
-            residue_name,
-            seq_id,
-            author_seq_id: seq_id.map(AuthorSeqId::Number),
-            use_author_key: true,
-            ins_code,
-            het,
-            name,
-            altloc,
-            x,
-            y,
-            z,
-            occupancy,
-            b_factor,
-        });
+        builder.push(
+            AtomRecord {
+                label_asym_id: ChainId::EMPTY,
+                auth_asym_id: chain_id,
+                comp_id,
+                residue_name,
+                seq_id: Some(seq_id),
+                author_seq_id: Some(AuthorSeqId::Number(seq_id)),
+                use_author_key: true,
+                ins_code,
+                het,
+                name,
+                altloc,
+                x,
+                y,
+                z,
+                occupancy,
+                b_factor,
+            },
+            Some(line_no),
+        )?;
     }
 
     if !saw_any {

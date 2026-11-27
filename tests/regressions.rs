@@ -1228,7 +1228,7 @@ fn binary_cif_modelcif_metrics_come_from_the_coordinate_block() {
 fn author_identifier_literal_null_marker_survives_exchange() {
     let cif =
         format!("{HDR}_atom_site.auth_seq_id\nATOM N ALA A . 1 0 0 '.'\nATOM N ALA A . 2 0 0 .\n");
-    let parsed = read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).unwrap();
+    let parsed = read_mmcif_from(cif.as_bytes(), &ReadOptions::default()).unwrap();
     let ir = kira_mmcif::ProteinIR::try_from(&parsed.structure).unwrap();
     assert_eq!(ir.residues.len(), 2);
     assert_eq!(

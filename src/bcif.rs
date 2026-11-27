@@ -336,24 +336,27 @@ fn build(
             continue;
         };
 
-        builder.push(AtomRecord {
-            label_asym_id,
-            auth_asym_id,
-            comp_id: info.comp,
-            residue_name,
-            seq_id: seq,
-            author_seq_id: auth_seq,
-            use_author_key: seq_id.is_none(),
-            ins_code: ins_code.as_ref().and_then(|c| c.get(row)),
-            het: group == AtomGroup::Hetatm,
-            name,
-            altloc: altloc.as_ref().and_then(|c| c.get(row)),
-            x,
-            y,
-            z,
-            occupancy: occupancy.as_ref().and_then(|c| c.get(row)),
-            b_factor: b_iso.as_ref().and_then(|c| c.get(row)),
-        });
+        builder.push(
+            AtomRecord {
+                label_asym_id,
+                auth_asym_id,
+                comp_id: info.comp,
+                residue_name,
+                seq_id: seq,
+                author_seq_id: auth_seq,
+                use_author_key: seq_id.is_none(),
+                ins_code: ins_code.as_ref().and_then(|c| c.get(row)),
+                het: group == AtomGroup::Hetatm,
+                name,
+                altloc: altloc.as_ref().and_then(|c| c.get(row)),
+                x,
+                y,
+                z,
+                occupancy: occupancy.as_ref().and_then(|c| c.get(row)),
+                b_factor: b_iso.as_ref().and_then(|c| c.get(row)),
+            },
+            None,
+        )?;
     }
 
     builder.finish(metadata)

@@ -549,24 +549,27 @@ impl RowAcc {
             ResidueName::from_label_comp_id_bytes(self.comp.as_bytes())
         };
 
-        builder.push(AtomRecord {
-            label_asym_id: self.asym,
-            auth_asym_id: self.auth_asym,
-            comp_id: self.comp,
-            residue_name,
-            seq_id,
-            author_seq_id,
-            use_author_key: !self.seq_seen,
-            ins_code: self.ins,
-            het: self.group == AtomGroup::Hetatm,
-            name,
-            altloc: self.altloc,
-            x: self.x,
-            y: self.y,
-            z: self.z,
-            occupancy: self.occupancy,
-            b_factor: self.b_factor,
-        });
+        builder.push(
+            AtomRecord {
+                label_asym_id: self.asym,
+                auth_asym_id: self.auth_asym,
+                comp_id: self.comp,
+                residue_name,
+                seq_id,
+                author_seq_id,
+                use_author_key: !self.seq_seen,
+                ins_code: self.ins,
+                het: self.group == AtomGroup::Hetatm,
+                name,
+                altloc: self.altloc,
+                x: self.x,
+                y: self.y,
+                z: self.z,
+                occupancy: self.occupancy,
+                b_factor: self.b_factor,
+            },
+            line,
+        )?;
         Ok(())
     }
 }

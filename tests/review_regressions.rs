@@ -51,3 +51,25 @@ fn archive_microheterogeneity_is_one_position_with_two_variants() {
         assert_eq!(sequence.as_bytes()[index], b'X');
     }
 }
+
+#[test]
+fn unidentified_residues_are_diagnosed_and_keep_local_boundaries() {
+    let cif = format!(
+        "{HDR}ATOM N ALA A . 1 0 0\nATOM CA ALA A . 2 0 0\nATOM N ALA A . 3 0 0\nATOM CA ALA A . 4 0 0\n"
+    );
+    let parsed = read_mmcif_from(cif.as_bytes(), &ReadOptions::default()).unwrap();
+    let residues = &parsed.structure.models[0].chains[0].residues;
+    assert_eq!(residues.len(), 2);
+    assert_eq!(residues[0].atoms.len(), 2);
+    assert_eq!(residues[1].atoms[0].x, 3.0);
+    assert_eq!(parsed.warnings.len(), 2);
+    assert!(read_mmcif_from(cif.as_bytes(), &ReadOptions::strict()).is_err());
+
+    let invalid = pdb_atom(
+        "ATOM", 1, "CA", ' ', "ALA", 'A', "bad!", ' ', 0., 0., 0., 1., 0.,
+    );
+    assert!(matches!(
+        read_pdb_from(invalid.as_bytes(), &ReadOptions::strict()),
+        Err(MmCifError::Parse(_))
+    ));
+}

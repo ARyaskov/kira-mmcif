@@ -87,7 +87,8 @@ struct ResKey {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ResiduePosition {
     Label(i32),
-    Author(Option<AuthorSeqId>),
+    Author(AuthorSeqId),
+    Anonymous(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,6 +131,8 @@ pub(crate) struct StructureBuilder {
     last_model: Option<usize>,
     warnings: Vec<Warning>,
     dropped: u64,
+    next_anonymous: u32,
+    last_anonymous: Option<(usize, u32, u32)>,
 }
 
 impl StructureBuilder {
@@ -142,6 +145,8 @@ impl StructureBuilder {
             last_model: None,
             warnings: Vec::new(),
             dropped: 0,
+            next_anonymous: 0,
+            last_anonymous: None,
         }
     }
 
@@ -188,22 +193,64 @@ impl StructureBuilder {
         selected
     }
 
-    pub(crate) fn push(&mut self, record: AtomRecord) {
+    pub(crate) fn push(&mut self, record: AtomRecord, line: Option<u64>) -> Result<(), MmCifError> {
+        let position = if !record.use_author_key
+            && let Some(seq) = record.seq_id
+        {
+            Some(ResiduePosition::Label(seq))
+        } else {
+            record.author_seq_id.clone().map(ResiduePosition::Author)
+        };
+        if position.is_none() && !self.opts.lenient {
+            return self.bad_row(line, "residue has no label or author identifier");
+        }
+
         let model_pos = self
             .last_model
             .expect("select the model before pushing an atom");
-        let model = &mut self.models[model_pos];
-        let chain_pos = model.chain_pos(record.label_asym_id, record.auth_asym_id);
-        let chain = &mut model.chains[chain_pos as usize];
-
-        let key = ResKey {
-            position: match record.seq_id {
-                Some(seq) if !record.use_author_key => ResiduePosition::Label(seq),
-                _ => ResiduePosition::Author(record.author_seq_id.clone()),
-            },
-            ins_code: record.ins_code,
-            comp_id: record.comp_id,
+        let chain_pos = self.models[model_pos].chain_pos(record.label_asym_id, record.auth_asym_id);
+        let key = match position {
+            Some(position) => {
+                self.last_anonymous = None;
+                ResKey {
+                    position,
+                    ins_code: record.ins_code,
+                    comp_id: record.comp_id,
+                }
+            }
+            None => {
+                let chain = &self.models[model_pos].chains[chain_pos as usize];
+                let previous = self
+                    .last_anonymous
+                    .filter(|&(model, chain_id, _)| model == model_pos && chain_id == chain_pos)
+                    .map(|(_, _, index)| index);
+                let mut key = ResKey {
+                    position: ResiduePosition::Anonymous(previous.unwrap_or(self.next_anonymous)),
+                    ins_code: record.ins_code,
+                    comp_id: record.comp_id,
+                };
+                let continues = previous.is_some()
+                    && chain.last_key.as_ref() == Some(&key)
+                    && !chain.residues[chain.last_pos as usize]
+                        .atoms
+                        .iter()
+                        .any(|atom| atom.name == record.name && atom.altloc == record.altloc);
+                if !continues {
+                    let index = self.next_anonymous;
+                    self.next_anonymous = index
+                        .checked_add(1)
+                        .ok_or(MmCifError::ResourceLimit("anonymous residues"))?;
+                    key.position = ResiduePosition::Anonymous(index);
+                    self.last_anonymous = Some((model_pos, chain_pos, index));
+                    self.warn(
+                        line,
+                        "residue has no identifier; using consecutive atom records",
+                    );
+                }
+                key
+            }
         };
+        let chain = &mut self.models[model_pos].chains[chain_pos as usize];
         let res_pos = chain.residue_pos(key, &record);
         let residue = &mut chain.residues[res_pos as usize];
 
@@ -211,7 +258,7 @@ impl StructureBuilder {
             atom.name == record.name
                 && (self.opts.altloc == AltlocSelect::FirstAtom || atom.altloc == record.altloc)
         }) {
-            return;
+            return Ok(());
         }
         residue.atoms.push(Atom {
             name: record.name,
@@ -226,6 +273,7 @@ impl StructureBuilder {
                 record.b_factor.is_some(),
             ),
         });
+        Ok(())
     }
 
     fn model_pos(&mut self, num: i32) -> usize {
