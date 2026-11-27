@@ -468,3 +468,19 @@ fn assembled_output_budgets_apply_before_selection_and_flattening() {
         Err(MmCifError::ResourceLimit("ProteinIR atoms"))
     ));
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn exchange_consumers_share_the_same_acceptance_corpus() {
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/exchange");
+    for name in [
+        "valid",
+        "invalid-flags",
+        "invalid-ownership",
+        "invalid-alternate-projection",
+    ] {
+        let input = std::fs::read_to_string(format!("{directory}/{name}.json")).unwrap();
+        let result = ProteinIR::read_exchange(&mut serde_json::Deserializer::from_str(&input));
+        assert_eq!(result.is_ok(), name == "valid", "{name}");
+    }
+}

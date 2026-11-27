@@ -44,8 +44,14 @@ def _int(value, lo, hi):
     return value
 
 
+def _array(value):
+    if not isinstance(value, list):
+        raise ValueError("ProteinIR array must be a JSON list")
+    return value
+
+
 def _float_column(values, count):
-    if len(values) != count or any(type(value) not in (int, float) for value in values):
+    if len(_array(values)) != count or any(type(value) not in (int, float) for value in values):
         raise ValueError("invalid float column")
     with np.errstate(over="ignore", invalid="ignore"):
         array = np.asarray(values, dtype=np.float32)
@@ -66,6 +72,22 @@ def _code(value):
     return "" if value is None else chr(_int(value, 0, 255))
 
 
+def _alternate(value):
+    if isinstance(value, str):
+        if not value:
+            raise ValueError("empty alternate identifier")
+        return value
+    return _code(value)
+
+
+def _identifier(value):
+    if not isinstance(value, str) or len(value) > 15 or any(
+        not 33 <= ord(char) <= 126 for char in value
+    ):
+        raise ValueError("invalid fixed-size identifier")
+    return value
+
+
 def from_exchange(document: dict) -> ProteinArrays:
     """Validate an exchange object and preserve coordinate-file missing values."""
     try:
@@ -79,15 +101,27 @@ def _from_exchange(document):
         raise ValueError("unsupported ProteinIR exchange version")
     ir = document["protein_ir"]
     atoms = ir["atoms"]
-    residues = ir["residues"]
-    chains = ir["chains"]
+    residues = _array(ir["residues"])
+    chains = _array(ir["chains"])
     count = len(atoms["x"])
     coordinates = np.column_stack([_float_column(atoms[axis], count) for axis in "xyz"])
-    atom_kind = np.asarray([_int(i, 0, 5) for i in atoms["atom_kind"]], dtype=np.uint8)
+    atom_kind = np.asarray([_int(i, 0, 5) for i in _array(atoms["atom_kind"])], dtype=np.uint8)
     residue_index = np.asarray(
-        [_int(i, 0, len(residues) - 1) for i in atoms["residue_idx"]], dtype=np.uint32,
+        [_int(i, 0, len(residues) - 1) for i in _array(atoms["residue_idx"])], dtype=np.uint32,
     )
-    alternates = atoms.get("alternate_ids") or atoms.get("altloc") or [None] * count
+    full_alternates = _array(atoms.get("alternate_ids", []))
+    legacy_alternates = _array(atoms.get("altloc", []))
+    if legacy_alternates and len(legacy_alternates) != count:
+        raise ValueError("atom column lengths differ")
+    if full_alternates and legacy_alternates:
+        for full, byte in zip(full_alternates, legacy_alternates, strict=True):
+            encoded = full.encode("utf-8") if isinstance(full, str) else b""
+            expected = (encoded[0] if len(encoded) == 1 else None) if isinstance(full, str) else full
+            if byte is not None:
+                _int(byte, 0, 255)
+            if expected != byte:
+                raise ValueError("alternate identifier projection disagrees")
+    alternates = full_alternates or legacy_alternates or [None] * count
     if len(atom_kind) != count or len(residue_index) != count or len(alternates) != count:
         raise ValueError("atom column lengths differ")
 
@@ -100,6 +134,9 @@ def _from_exchange(document):
             raise ValueError("invalid residue atom range or atom owner")
         end = offset + size
         flags[number] = np.isin(np.arange(4), atom_kind[offset:end])
+        reported = [residue[name] for name in ("has_n", "has_ca", "has_c", "has_o")]
+        if any(type(value) is not bool for value in reported) or not np.array_equal(flags[number], reported):
+            raise ValueError("backbone flags disagree with atom kinds")
     if end != count:
         raise ValueError("residue ranges do not cover all atoms")
 
@@ -109,9 +146,22 @@ def _from_exchange(document):
         end = _int(chain["residue_end"], start, len(residues))
         if start != len(keys):
             raise ValueError("invalid chain residue range")
+        chain_id = _identifier(chain["chain_id"])
+        author_chain = _identifier(chain["auth_chain_id"])
+        label_chain = chain.get("label_chain_id")
+        if label_chain is not None:
+            _identifier(label_chain)
+        segment = chain.get("pdb_segment")
+        if segment is not None:
+            _int(segment, 0, 2**32 - 1)
         for residue in residues[start:end]:
             if residue["chain_id"] != chain["chain_id"]:
                 raise ValueError("residue belongs to the wrong chain")
+            _int(residue["residue_name"], 0, 255)
+            _int(residue["residue_number"], -(2**31), 2**31 - 1)
+            _int(residue["auth_residue_number"], -(2**31), 2**31 - 1)
+            if type(residue["het"]) is not bool:
+                raise ValueError("hetero flag must be boolean")
             owner = residue.get("chain_idx")
             if owner is not None and _int(owner, 0, len(chains) - 1) != chain_index:
                 raise ValueError("residue chain index does not match its range")
@@ -131,9 +181,9 @@ def _from_exchange(document):
             else:
                 author = _int(author, -(2**31), 2**31 - 1)
             keys.append(ResidueKey(
-                chain_index, chain["chain_id"], chain.get("label_chain_id"), label,
-                chain["auth_chain_id"], author,
-                _code(residue["ins_code"]).strip("\0") or None, residue["comp_id"],
+                chain_index, chain_id, label_chain, label,
+                author_chain, author,
+                _code(residue["ins_code"]).strip("\0") or None, _identifier(residue["comp_id"]),
             ))
     if len(keys) != len(residues):
         raise ValueError("chain ranges do not cover all residues")
@@ -146,9 +196,9 @@ def _from_exchange(document):
         coordinates=coordinates,
         atom_kind=atom_kind,
         atom_residue_index=residue_index,
-        alternate_location=np.asarray([value if isinstance(value, str) else _code(value) for value in alternates], dtype=str),
-        occupancy=_masked(_float_column(atoms["occupancy"], count), atoms.get("occupancy_present")),
-        b_factor=_masked(_float_column(atoms["b_factor"], count), atoms.get("b_factor_present")),
+        alternate_location=np.asarray([_alternate(value) for value in alternates], dtype=str),
+        occupancy=_masked(_float_column(atoms["occupancy"], count), _array(atoms.get("occupancy_present", []))),
+        b_factor=_masked(_float_column(atoms["b_factor"], count), _array(atoms.get("b_factor_present", []))),
         residue_keys=tuple(keys),
         backbone_present=flags,
     )

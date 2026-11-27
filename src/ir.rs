@@ -162,6 +162,27 @@ impl ProteinIR {
             return Err(MmCifError::InvalidProteinIr("unknown atom kind"));
         }
 
+        if atoms
+            .alternate_ids
+            .iter()
+            .flatten()
+            .any(|id| id.as_bytes().is_empty())
+        {
+            return Err(MmCifError::InvalidProteinIr("empty alternate identifier"));
+        }
+        if !atoms.altloc.is_empty()
+            && !atoms.alternate_ids.is_empty()
+            && atoms
+                .altloc
+                .iter()
+                .zip(&atoms.alternate_ids)
+                .any(|(byte, full)| *byte != full.as_ref().and_then(AltlocId::as_byte))
+        {
+            return Err(MmCifError::InvalidProteinIr(
+                "alternate identifier projection disagrees",
+            ));
+        }
+
         let mut atom_start = 0;
         for (index, residue) in self.residues.iter().enumerate() {
             let start = residue.atom_offset as usize;
@@ -175,6 +196,17 @@ impl ProteinIR {
             {
                 return Err(MmCifError::InvalidProteinIr(
                     "atom points to the wrong residue",
+                ));
+            }
+            let kinds = &atoms.atom_kind[start..end];
+            let reported = [residue.has_n, residue.has_ca, residue.has_c, residue.has_o];
+            if reported
+                .into_iter()
+                .zip(0_u8..4)
+                .any(|(present, kind)| present != kinds.contains(&kind))
+            {
+                return Err(MmCifError::InvalidProteinIr(
+                    "backbone flags disagree with atom kinds",
                 ));
             }
             atom_start = end;
@@ -220,6 +252,27 @@ impl ProteinIR {
             schema_version: 1,
             protein_ir: self,
         })
+    }
+
+    /// Read and validate a version-1 exchange envelope using the caller's serde format.
+    #[cfg(feature = "serde")]
+    pub fn read_exchange<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            schema_version: u32,
+            protein_ir: ProteinIR,
+        }
+
+        let envelope = <Envelope as serde::Deserialize>::deserialize(deserializer)?;
+        if envelope.schema_version != 1 {
+            return Err(D::Error::custom("unsupported ProteinIR exchange version"));
+        }
+        envelope.protein_ir.validate().map_err(D::Error::custom)?;
+        Ok(envelope.protein_ir)
     }
 
     /// Coordinate positions in chain order, retaining every component variant.

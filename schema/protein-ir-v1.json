@@ -1,0 +1,314 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Kira ProteinIR exchange v1",
+  "description": "Atom columns share a length. Optional legacy columns may be absent or empty. Chain and residue ranges are contiguous, cover their targets, and agree with ownership indices. Backbone flags are derived from atom kinds. The legacy alternate is the one-byte projection of the full value when both columns exist.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "protein_ir"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "protein_ir": {
+      "type": "object",
+      "required": [
+        "atoms",
+        "residues",
+        "chains"
+      ],
+      "properties": {
+        "atoms": {
+          "$ref": "#/$defs/atoms"
+        },
+        "residues": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/residue"
+          }
+        },
+        "chains": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/chain"
+          }
+        },
+        "model_number": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/i32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "u8": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    },
+    "u32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "i32": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[!-~]{0,15}$"
+    },
+    "alternate": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/u8"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    },
+    "atoms": {
+      "type": "object",
+      "required": [
+        "x",
+        "y",
+        "z",
+        "residue_idx",
+        "atom_kind",
+        "b_factor",
+        "occupancy"
+      ],
+      "properties": {
+        "x": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "y": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "z": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "residue_idx": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/u32"
+          }
+        },
+        "atom_kind": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          }
+        },
+        "b_factor": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "occupancy": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "altloc": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/u8"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "alternate_ids": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/alternate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "b_factor_present": {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          }
+        },
+        "occupancy_present": {
+          "type": "array",
+          "items": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "residue": {
+      "type": "object",
+      "required": [
+        "chain_id",
+        "residue_name",
+        "comp_id",
+        "residue_number",
+        "auth_residue_number",
+        "ins_code",
+        "atom_offset",
+        "atom_count",
+        "het",
+        "has_n",
+        "has_ca",
+        "has_c",
+        "has_o"
+      ],
+      "properties": {
+        "chain_id": {
+          "$ref": "#/$defs/id"
+        },
+        "residue_name": {
+          "$ref": "#/$defs/u8"
+        },
+        "comp_id": {
+          "$ref": "#/$defs/id"
+        },
+        "residue_number": {
+          "$ref": "#/$defs/i32"
+        },
+        "auth_residue_number": {
+          "$ref": "#/$defs/i32"
+        },
+        "ins_code": {
+          "$ref": "#/$defs/u8"
+        },
+        "atom_offset": {
+          "$ref": "#/$defs/u32"
+        },
+        "atom_count": {
+          "$ref": "#/$defs/u32"
+        },
+        "het": {
+          "type": "boolean"
+        },
+        "has_n": {
+          "type": "boolean"
+        },
+        "has_ca": {
+          "type": "boolean"
+        },
+        "has_c": {
+          "type": "boolean"
+        },
+        "has_o": {
+          "type": "boolean"
+        },
+        "chain_idx": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label_seq_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/i32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "author_seq_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/i32"
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "chain": {
+      "type": "object",
+      "required": [
+        "chain_id",
+        "auth_chain_id",
+        "residue_start",
+        "residue_end"
+      ],
+      "properties": {
+        "chain_id": {
+          "$ref": "#/$defs/id"
+        },
+        "auth_chain_id": {
+          "$ref": "#/$defs/id"
+        },
+        "residue_start": {
+          "$ref": "#/$defs/u32"
+        },
+        "residue_end": {
+          "$ref": "#/$defs/u32"
+        },
+        "label_chain_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pdb_segment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/u32"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -34,6 +35,18 @@ def main():
     legacy = deepcopy(document)
     del legacy["protein_ir"]["atoms"]["b_factor_present"]
     assert np.all(from_exchange(legacy).b_factor.mask)
+
+
+    fixtures = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "exchange"
+    for path in sorted(fixtures.glob("*.json")):
+        try:
+            fixture = from_exchange(json.loads(path.read_text(encoding="utf-8")))
+        except ValueError:
+            assert path.stem.startswith("invalid-"), path
+        else:
+            assert path.stem == "valid", path
+            assert fixture.alternate_location.tolist() == ["A2"]
+            assert fixture.residue_keys[0].chain_index == 0
 
 
 if __name__ == "__main__":

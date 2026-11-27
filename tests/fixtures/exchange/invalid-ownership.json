@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "protein_ir": {
+    "model_number": 4,
+    "atoms": {
+      "x": [
+        1
+      ],
+      "y": [
+        2
+      ],
+      "z": [
+        3
+      ],
+      "residue_idx": [
+        0
+      ],
+      "atom_kind": [
+        1
+      ],
+      "altloc": [
+        null
+      ],
+      "alternate_ids": [
+        "A2"
+      ],
+      "b_factor": [
+        0
+      ],
+      "occupancy": [
+        1
+      ],
+      "b_factor_present": [
+        true
+      ],
+      "occupancy_present": [
+        false
+      ]
+    },
+    "residues": [
+      {
+        "chain_id": "A",
+        "chain_idx": 1,
+        "label_seq_id": 1,
+        "residue_name": 0,
+        "comp_id": "ALA",
+        "residue_number": 1,
+        "auth_residue_number": 5,
+        "author_seq_id": "005",
+        "ins_code": 0,
+        "het": false,
+        "atom_offset": 0,
+        "atom_count": 1,
+        "has_n": false,
+        "has_ca": true,
+        "has_c": false,
+        "has_o": false
+      }
+    ],
+    "chains": [
+      {
+        "chain_id": "A",
+        "auth_chain_id": "X",
+        "label_chain_id": "A",
+        "residue_start": 0,
+        "residue_end": 1
+      }
+    ]
+  }
+}

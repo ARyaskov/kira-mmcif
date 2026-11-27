@@ -163,7 +163,11 @@ regenerate the compact parent lookup and record the source checksum.
 
 With the `serde` feature, `ProteinIR::exchange()` validates column lengths,
 numeric values, atom ownership and contiguous ranges before producing a
-versioned serialization envelope. The included NumPy adapter consumes version 1.
+versioned serialization envelope. The included NumPy adapter and
+`ProteinIR::read_exchange` consume [version 1](schema/protein-ir-v1.json).
+Both check ownership, contiguous ranges, backbone flags, and the legacy
+projection of full alternate identifiers. The chain index disambiguates
+coordinate chains with identical effective IDs.
 
 ```sh
 cargo run --quiet --features serde --example protein_ir_json -- input.cif > structure.json
