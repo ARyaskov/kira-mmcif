@@ -235,8 +235,13 @@ impl MetadataTables {
                 bad(origin, "_ma_qa_metric", "id")?;
                 continue;
             };
-            if definitions.insert(id.as_str(), (name, kind)).is_some() {
-                bad(origin, "_ma_qa_metric", "duplicate id")?;
+            match definitions.entry(id.as_str()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((name, kind));
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    bad(origin, "_ma_qa_metric", "duplicate id")?
+                }
             }
         }
         let models: std::collections::HashSet<_> =
@@ -292,6 +297,75 @@ impl MetadataTables {
             }
         }
         Ok(metrics)
+    }
+
+    pub(crate) fn validate_polymer(
+        &mut self,
+        mut bad: impl FnMut(MetadataOrigin, &str, &str) -> Result<(), MmCifError>,
+    ) -> Result<(), MmCifError> {
+        let present =
+            |value: &Option<String>| value.as_ref().is_some_and(|value| !value.is_empty());
+        let sequence = |value: &Option<String>| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.parse::<i32>().is_ok())
+        };
+        let valid_chain = |value: &Option<String>| {
+            value
+                .as_deref()
+                .and_then(ChainId::from_label_asym_id)
+                .is_some_and(|id| !id.is_empty())
+        };
+        let component = |value: &Option<String>| {
+            value
+                .as_ref()
+                .and_then(|value| CompId::from_bytes(value.as_bytes()))
+                .is_some_and(|id| !id.is_empty())
+        };
+
+        for (category, name) in [
+            (Category::Entity, "_entity"),
+            (Category::EntityPoly, "_entity_poly"),
+            (Category::EntityPolySeq, "_entity_poly_seq"),
+            (Category::StructAsym, "_struct_asym"),
+            (Category::PolySeqScheme, "_pdbx_poly_seq_scheme"),
+        ] {
+            let table = &mut self.0[category as usize];
+            let malformed = |row: &MetadataRow| match category {
+                Category::Entity if !present(&row[0]) => Some("id"),
+                Category::Entity | Category::EntityPoly if !present(&row[1]) => Some("type"),
+                Category::EntityPoly | Category::EntityPolySeq if !present(&row[0]) => {
+                    Some("entity_id")
+                }
+                Category::EntityPolySeq if !sequence(&row[1]) => Some("num"),
+                Category::EntityPolySeq if !component(&row[2]) => Some("mon_id"),
+                Category::StructAsym if !valid_chain(&row[0]) => Some("id"),
+                Category::StructAsym | Category::PolySeqScheme if !present(&row[1]) => {
+                    Some("entity_id")
+                }
+                Category::PolySeqScheme if !valid_chain(&row[0]) => Some("asym_id"),
+                Category::PolySeqScheme if !sequence(&row[2]) => Some("seq_id"),
+                _ => None,
+            };
+            let mut failure = Ok(());
+            table.rows.retain(|(row, origin)| {
+                let Some(field) = malformed(row) else {
+                    return true;
+                };
+                if failure.is_ok() {
+                    failure = bad(*origin, name, field);
+                }
+                false
+            });
+            failure?;
+            if !table.single_row.is_empty()
+                && let Some(field) = malformed(&table.single_row)
+            {
+                bad(MetadataOrigin::Text(table.single_line), name, field)?;
+                table.single_row.clear();
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_polymer_metadata(&self, structure: &mut Structure) -> Vec<PolymerChain> {

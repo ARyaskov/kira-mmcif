@@ -191,6 +191,31 @@ impl StructureBuilder {
         }
     }
 
+    fn bad_metadata(
+        &mut self,
+        origin: MetadataOrigin,
+        category: &str,
+        field: &str,
+    ) -> Result<(), MmCifError> {
+        let (line, message) = match origin {
+            MetadataOrigin::Text(line) => (line, format!("{category}: invalid or missing {field}")),
+            MetadataOrigin::Binary(row) => (
+                None,
+                format!("BinaryCIF {category} row {row}: invalid or missing {field}"),
+            ),
+        };
+        if self.opts.lenient {
+            self.stats.malformed_metadata_rows += 1;
+            self.warn(line, message);
+            Ok(())
+        } else {
+            Err(match line {
+                Some(line) => MmCifError::parse_at(line, message),
+                None => MmCifError::parse(message),
+            })
+        }
+    }
+
     /// Observe a coordinate record before atom and residue filtering.
     pub(crate) fn select_model(&mut self, model_num: i32) -> Result<bool, MmCifError> {
         let selected = match self.opts.model {
@@ -324,7 +349,7 @@ impl StructureBuilder {
 
     pub(crate) fn finish(
         mut self,
-        metadata: Option<MetadataTables>,
+        mut metadata: Option<MetadataTables>,
     ) -> Result<ParsedStructure, MmCifError> {
         if let ModelSelect::Number(number) = self.opts.model
             && self.models.is_empty()
@@ -364,37 +389,29 @@ impl StructureBuilder {
             });
         }
         let mut structure = Structure { models };
-        let polymer_chains = metadata
-            .as_ref()
-            .filter(|_| self.opts.polymer_metadata)
-            .map(|tables| tables.apply_polymer_metadata(&mut structure))
-            .unwrap_or_default();
-        let modelcif_local_metrics =
-            if let Some(tables) = metadata.as_ref().filter(|_| self.opts.modelcif_metrics) {
+        let polymer_chains = if self.opts.polymer_metadata {
+            if let Some(tables) = metadata.as_mut() {
+                tables.validate_polymer(|origin, category, field| {
+                    self.bad_metadata(origin, category, field)
+                })?;
+                tables.apply_polymer_metadata(&mut structure)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let modelcif_local_metrics = if self.opts.modelcif_metrics {
+            if let Some(tables) = metadata.as_ref() {
                 tables.modelcif_metrics(&structure, |origin, category, field| {
-                    let (line, message) = match origin {
-                        MetadataOrigin::Text(line) => {
-                            (line, format!("{category}: invalid or missing {field}"))
-                        }
-                        MetadataOrigin::Binary(row) => (
-                            None,
-                            format!("BinaryCIF {category} row {row}: invalid or missing {field}"),
-                        ),
-                    };
-                    if self.opts.lenient {
-                        self.stats.malformed_metadata_rows += 1;
-                        self.warn(line, message);
-                        Ok(())
-                    } else {
-                        Err(match line {
-                            Some(line) => MmCifError::parse_at(line, message),
-                            None => MmCifError::parse(message),
-                        })
-                    }
+                    self.bad_metadata(origin, category, field)
                 })?
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
         self.stats.warnings_suppressed = self
             .warning_count
             .saturating_sub(self.warnings.len() as u64);

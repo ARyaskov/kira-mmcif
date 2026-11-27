@@ -6,7 +6,7 @@ use support::*;
 #[test]
 fn fallback_chain_never_matches_the_declared_label_namespace() {
     let cif = format!(
-        "{HDR}_atom_site.auth_asym_id\nATOM N ALA . 1 1 0 0 A\nATOM N ALA A 1 2 0 0 A\n\
+        "{HDR}_atom_site.auth_asym_id\n_atom_site.auth_seq_id\nATOM N ALA . 1 1 0 0 A 100\nATOM N ALA A 1 2 0 0 A 200\n\
         loop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n\
         _pdbx_poly_seq_scheme.seq_id\n_pdbx_poly_seq_scheme.mon_id\nA 1 1 ALA\n"
     );
@@ -17,6 +17,14 @@ fn fallback_chain_never_matches_the_declared_label_namespace() {
     .unwrap();
     let chain = &parsed.polymer_chains[0];
     assert_eq!(chain.positions[0].observations.len(), 1);
+    assert_eq!(
+        chain.positions[0].observations[0]
+            .author_seq_id
+            .as_ref()
+            .unwrap()
+            .numeric(),
+        Some(200)
+    );
     let model = &parsed.structure.models[0];
     assert_eq!(model.chains[0].label_id, None);
     assert_eq!(model.chains[1].label_id.unwrap().as_str(), "A");
@@ -483,4 +491,31 @@ fn exchange_consumers_share_the_same_acceptance_corpus() {
         let result = ProteinIR::read_exchange(&mut serde_json::Deserializer::from_str(&input));
         assert_eq!(result.is_ok(), name == "valid", "{name}");
     }
+}
+
+#[test]
+fn malformed_polymer_metadata_reports_the_category_instead_of_disappearing() {
+    let cif = format!(
+        "{HDR}ATOM CA ALA A 1 0 0 0\n\
+        _struct_asym.id A\n_struct_asym.entity_id 1\n\
+        loop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n\
+        1 invalid ALA\n1 1 ALA\n"
+    );
+    let error = read_mmcif_from(
+        cif.as_bytes(),
+        &ReadOptions::strict().polymer_metadata(true),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("_entity_poly_seq: invalid or missing num")
+    );
+    let parsed = read_mmcif_from(
+        cif.as_bytes(),
+        &ReadOptions::default().polymer_metadata(true),
+    )
+    .unwrap();
+    assert_eq!(parsed.stats.malformed_metadata_rows, 1);
+    assert_eq!(parsed.polymer_chains[0].positions.len(), 1);
 }

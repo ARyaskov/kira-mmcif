@@ -181,7 +181,7 @@ impl AltlocId {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Atom {
     pub name: AtomName,
-    /// `label_alt_id` / PDB `altLoc`. `None` for `.` and `?`.
+    /// Single-byte projection of the full alternate identifier.
     pub altloc: Option<u8>,
     /// Full identifier, including multi-character CIF values.
     #[cfg_attr(feature = "serde", serde(default))]

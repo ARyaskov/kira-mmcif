@@ -185,6 +185,10 @@ impl ProteinIR {
 
         let mut atom_start = 0;
         for (index, residue) in self.residues.iter().enumerate() {
+            if matches!(&residue.author_seq_id, Some(AuthorSeqId::Text(value)) if value.is_empty())
+            {
+                return Err(MmCifError::InvalidProteinIr("empty author identifier"));
+            }
             let start = residue.atom_offset as usize;
             let end = start
                 .checked_add(residue.atom_count as usize)
