@@ -8,16 +8,51 @@ use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
-use crate::error::Warning;
+use crate::error::{MmCifError, Warning};
 use crate::model::{
     Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
 };
-use crate::options::{ModelSelect, ReadOptions};
+use crate::options::{ModelSelect, ParsedStructure, ReadOptions};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomGroup {
+    Atom,
+    Hetatm,
+    Other,
+}
+
+impl AtomGroup {
+    pub(crate) fn from_bytes(value: &[u8]) -> Self {
+        if value.eq_ignore_ascii_case(b"ATOM") || crate::numeric::is_null(value) {
+            Self::Atom
+        } else if value.eq_ignore_ascii_case(b"HETATM") {
+            Self::Hetatm
+        } else {
+            Self::Other
+        }
+    }
+}
+
+pub(crate) fn accepts_atom(
+    options: &ReadOptions,
+    group: AtomGroup,
+    name: AtomName,
+    polymer_position: bool,
+    parent: Option<ResidueName>,
+) -> bool {
+    options.atoms.accepts(name)
+        && match group {
+            AtomGroup::Atom => true,
+            AtomGroup::Hetatm => {
+                options.include_polymer_hetatm && polymer_position && parent.is_some()
+            }
+            AtomGroup::Other => false,
+        }
+}
 
 /// One accepted `_atom_site` row, already parsed and filtered.
 #[derive(Debug, Clone)]
 pub(crate) struct AtomRecord {
-    pub model_num: i32,
     pub asym_id: ChainId,
     pub auth_asym_id: ChainId,
     pub comp_id: CompId,
@@ -107,27 +142,39 @@ impl StructureBuilder {
         }
     }
 
-    /// True when the row's model number is not wanted. Callers may use this to
-    /// skip work before assembling a full [`AtomRecord`].
-    pub(crate) fn model_accepted(&mut self, model_num: i32) -> bool {
-        match self.opts.model {
-            ModelSelect::All => true,
-            ModelSelect::Number(n) => model_num == n,
-            ModelSelect::First => match self.first_model {
-                Some(first) => model_num == first,
-                None => {
-                    self.first_model = Some(model_num);
-                    true
-                }
-            },
+    pub(crate) fn bad_row(
+        &mut self,
+        line: Option<u64>,
+        message: impl Into<String>,
+    ) -> Result<(), MmCifError> {
+        if self.opts.lenient {
+            self.warn(line, format!("row skipped: {}", message.into()));
+            Ok(())
+        } else {
+            Err(match line {
+                Some(line) => MmCifError::parse_at(line, message),
+                None => MmCifError::parse(message),
+            })
         }
     }
 
-    pub(crate) fn push(&mut self, record: AtomRecord) {
-        if !self.model_accepted(record.model_num) {
-            return;
+    /// Observe a coordinate record before atom and residue filtering.
+    pub(crate) fn select_model(&mut self, model_num: i32) -> bool {
+        let selected = match self.opts.model {
+            ModelSelect::All => true,
+            ModelSelect::Number(n) => model_num == n,
+            ModelSelect::First => *self.first_model.get_or_insert(model_num) == model_num,
+        };
+        if selected {
+            self.model_pos(model_num);
         }
-        let model_pos = self.model_pos(record.model_num);
+        selected
+    }
+
+    pub(crate) fn push(&mut self, record: AtomRecord) {
+        let model_pos = self
+            .last_model
+            .expect("select the model before pushing an atom");
         let model = &mut self.models[model_pos];
         let chain_pos = model.chain_pos(record.asym_id, record.auth_asym_id);
         let chain = &mut model.chains[chain_pos as usize];
@@ -185,7 +232,12 @@ impl StructureBuilder {
         pos
     }
 
-    pub(crate) fn finish(mut self) -> (Structure, Vec<Warning>) {
+    pub(crate) fn finish(mut self) -> Result<ParsedStructure, MmCifError> {
+        if let ModelSelect::Number(number) = self.opts.model
+            && self.models.is_empty()
+        {
+            return Err(MmCifError::ModelNotFound(number));
+        }
         if self.dropped > self.warnings.len() as u64 {
             let extra = self.dropped - self.warnings.len() as u64;
             self.warnings.push(Warning {
@@ -210,13 +262,16 @@ impl StructureBuilder {
                 chains,
             });
         }
-        if models.is_empty() {
-            models.push(Model {
-                num: 1,
-                chains: Vec::new(),
+        if models.iter().all(|model| model.chains.is_empty()) {
+            self.warnings.push(Warning {
+                line: None,
+                message: "no atom passed the filters".into(),
             });
         }
-        (Structure { models }, self.warnings)
+        Ok(ParsedStructure {
+            structure: Structure { models },
+            warnings: self.warnings,
+        })
     }
 }
 

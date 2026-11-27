@@ -1,4 +1,4 @@
-use crate::builder::{AtomRecord, StructureBuilder};
+use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
@@ -108,17 +108,7 @@ pub(crate) fn parse_mmcif<R: BufRead>(
         return Err(MmCifError::MissingField("_atom_site"));
     }
 
-    let (structure, mut warnings) = builder.finish();
-    if structure.atom_count() == 0 {
-        warnings.push(crate::error::Warning {
-            line: None,
-            message: "an _atom_site loop was read but no atom passed the filters".into(),
-        });
-    }
-    Ok(ParsedStructure {
-        structure,
-        warnings,
-    })
+    builder.finish()
 }
 
 /// Returns true if the consumed loop was an `_atom_site` loop.
@@ -200,7 +190,7 @@ fn parse_loop<R: BufRead>(
             Some(token) => {
                 if value_index == 0 && !token.quoted && is_loop_terminator(token.bytes) {
                     terminator = Some((token.bytes.to_vec(), token.quoted));
-                } else if atom_site && !row.skip_rest {
+                } else if atom_site {
                     row.capture(dispatch[value_index], token.bytes, opts, row_line);
                 }
             }
@@ -326,12 +316,11 @@ impl Field {
 /// One `_atom_site` row under construction.
 ///
 /// Values are parsed as their column arrives, so nothing is copied. Once a
-/// filter rejects the row, `skip_rest` stops all further work on it, which
+/// filter rejects the row, subsequent fields are skipped except model and group, which
 /// skips the three coordinate conversions for every side-chain atom and every
 /// ligand row.
 struct RowAcc {
-    het: bool,
-    group_seen: bool,
+    group: AtomGroup,
     name: Option<AtomName>,
     altloc: Option<u8>,
     comp: CompId,
@@ -353,15 +342,14 @@ struct RowAcc {
     occupancy: f32,
     b_factor: f32,
     model: i32,
-    skip_rest: bool,
+    filtered: bool,
     error: Option<(Option<u64>, String)>,
 }
 
 impl Default for RowAcc {
     fn default() -> Self {
         Self {
-            het: false,
-            group_seen: false,
+            group: AtomGroup::Atom,
             name: None,
             altloc: None,
             comp: CompId::default(),
@@ -383,7 +371,7 @@ impl Default for RowAcc {
             occupancy: 1.0,
             b_factor: 0.0,
             model: 1,
-            skip_rest: false,
+            filtered: false,
             error: None,
         }
     }
@@ -394,39 +382,30 @@ impl RowAcc {
         if self.error.is_none() {
             self.error = Some((Some(line), message.into()));
         }
-        self.skip_rest = true;
     }
 
     fn capture(&mut self, field: Field, token: &[u8], opts: &ReadOptions, line: u64) {
+        if self.filtered && field != Field::ModelNum && field != Field::GroupPdb {
+            return;
+        }
         match field {
             Field::Ignore => {}
             Field::GroupPdb => {
-                self.group_seen = true;
-                if eq_ci(token, b"HETATM") {
-                    self.het = true;
-                } else if !eq_ci(token, b"ATOM") {
-                    self.skip_rest = true;
-                    return;
-                }
-                if self.het && !opts.include_polymer_hetatm {
-                    self.skip_rest = true;
-                }
+                self.group = AtomGroup::from_bytes(token);
+                self.filtered |= self.group == AtomGroup::Other
+                    || (self.group == AtomGroup::Hetatm
+                        && (!opts.include_polymer_hetatm
+                            || (self.comp_seen && self.parent.is_none())));
             }
             Field::LabelAtomId => match AtomName::from_label_atom_id_bytes(token) {
                 Some(name) if opts.atoms.accepts(name) => self.name = Some(name),
-                // Side chains and everything else leave here, before the
-                // coordinate columns are ever looked at.
-                _ => self.skip_rest = true,
+                _ => self.filtered = true,
             },
             Field::LabelCompId => {
                 self.comp_seen = true;
                 self.comp = CompId::truncating(token);
                 self.parent = standard_parent_bytes(token);
-                if self.group_seen && self.het && self.parent.is_none() {
-                    // A HETATM whose component has no standard parent is a
-                    // ligand, an ion or a water.
-                    self.skip_rest = true;
-                }
+                self.filtered |= self.group == AtomGroup::Hetatm && self.parent.is_none();
             }
             Field::LabelAsymId => match ChainId::from_bytes(token) {
                 Some(id) => {
@@ -529,34 +508,12 @@ impl RowAcc {
         builder: &mut StructureBuilder,
         line: Option<u64>,
     ) -> Result<(), MmCifError> {
-        if let Some((err_line, message)) = self.error.take() {
-            if builder.options().lenient {
-                builder.warn(err_line.or(line), format!("row skipped: {message}"));
-                return Ok(());
-            }
-            return match err_line {
-                Some(l) => Err(MmCifError::parse_at(l, message)),
-                None => Err(MmCifError::parse(message)),
-            };
-        }
-        if self.skip_rest {
+        if self.group == AtomGroup::Other || !builder.select_model(self.model) || self.filtered {
             return Ok(());
         }
         let Some(name) = self.name else {
             return Ok(());
         };
-        if !self.comp_seen || self.coords_seen != 7 {
-            let message = "row is missing a component id or a coordinate";
-            if builder.options().lenient {
-                builder.warn(line, message);
-                return Ok(());
-            }
-            return Err(match line {
-                Some(l) => MmCifError::parse_at(l, message),
-                None => MmCifError::parse(message),
-            });
-        }
-
         let seq_id = if self.seq_seen {
             self.seq
         } else {
@@ -568,15 +525,20 @@ impl RowAcc {
             seq_id.map(AuthorSeqId::Number)
         };
 
-        if self.het {
-            // Polymer membership in mmCIF is exactly "has a numeric
-            // label_seq_id"; ligands, ions and waters carry `.`.
-            if !builder.options().include_polymer_hetatm
-                || seq_id.is_none()
-                || self.parent.is_none()
-            {
-                return Ok(());
-            }
+        if !accepts_atom(
+            builder.options(),
+            self.group,
+            name,
+            seq_id.is_some(),
+            self.parent,
+        ) {
+            return Ok(());
+        }
+        if let Some((err_line, message)) = self.error.take() {
+            return builder.bad_row(err_line.or(line), message);
+        }
+        if !self.comp_seen || self.coords_seen != 7 {
+            return builder.bad_row(line, "row is missing a component id or a coordinate");
         }
 
         let residue_name = if builder.options().map_modified_residues {
@@ -597,7 +559,6 @@ impl RowAcc {
         };
 
         builder.push(AtomRecord {
-            model_num: self.model,
             asym_id,
             auth_asym_id,
             comp_id: self.comp,
@@ -606,7 +567,7 @@ impl RowAcc {
             author_seq_id,
             use_author_key: !self.seq_seen,
             ins_code: self.ins,
-            het: self.het,
+            het: self.group == AtomGroup::Hetatm,
             name,
             altloc: self.altloc,
             x: self.x,

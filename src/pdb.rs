@@ -7,7 +7,7 @@
 
 use std::io::BufRead;
 
-use crate::builder::{AtomRecord, StructureBuilder};
+use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{parse_f32, parse_hybrid36, parse_i32, trim_ascii};
@@ -72,27 +72,30 @@ pub(crate) fn parse_pdb<R: BufRead>(
             continue;
         };
 
-        // A truncated coordinate record cannot carry a z coordinate.
-        if record.len() < Z.1 {
-            report(&mut builder, &opts, line_no, "truncated coordinate record")?;
+        saw_coordinates = true;
+        if !builder.select_model(model_num) {
             continue;
         }
-        saw_coordinates = true;
 
-        if het && !opts.include_polymer_hetatm {
+        // A truncated coordinate record cannot carry a z coordinate.
+        if record.len() < Z.1 {
+            builder.bad_row(Some(line_no), "truncated coordinate record")?;
             continue;
         }
 
         let Some(name) = AtomName::from_label_atom_id_bytes(&record[NAME.0..NAME.1]) else {
             continue;
         };
-        if !opts.atoms.accepts(name) {
-            continue;
-        }
 
         let comp_bytes = trim_ascii(&record[RES_NAME.0..RES_NAME.1]);
         let parent = standard_parent_bytes(comp_bytes);
-        if het && parent.is_none() {
+        let group = if het {
+            AtomGroup::Hetatm
+        } else {
+            AtomGroup::Atom
+        };
+        // Legacy PDB has no label_seq_id. Its polymer HETATM heuristic uses the component.
+        if !accepts_atom(&opts, group, name, true, parent) {
             continue;
         }
         let comp_id = CompId::truncating(comp_bytes);
@@ -124,7 +127,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
             parse_f32(trim_ascii(&record[Y.0..Y.1])),
             parse_f32(trim_ascii(&record[Z.0..Z.1])),
         ) else {
-            report(&mut builder, &opts, line_no, "unreadable coordinates")?;
+            builder.bad_row(Some(line_no), "unreadable coordinates")?;
             continue;
         };
 
@@ -138,7 +141,6 @@ pub(crate) fn parse_pdb<R: BufRead>(
         };
 
         builder.push(AtomRecord {
-            model_num,
             asym_id: chain_id,
             auth_asym_id: chain_id,
             comp_id,
@@ -165,25 +167,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
         return Err(MmCifError::MissingField("ATOM/HETATM"));
     }
 
-    let (structure, warnings) = builder.finish();
-    Ok(ParsedStructure {
-        structure,
-        warnings,
-    })
-}
-
-fn report(
-    builder: &mut StructureBuilder,
-    opts: &ReadOptions,
-    line: u64,
-    message: &'static str,
-) -> Result<(), MmCifError> {
-    if opts.lenient {
-        builder.warn(Some(line), message);
-        Ok(())
-    } else {
-        Err(MmCifError::parse_at(line, message))
-    }
+    builder.finish()
 }
 
 #[inline]

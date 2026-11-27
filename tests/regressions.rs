@@ -930,3 +930,49 @@ fn author_identifiers_distinguish_residues_without_label_numbers() {
         );
     }
 }
+
+#[test]
+fn model_selection_precedes_atom_filtering_in_each_format() {
+    let cif = format!(
+        "{HDR}_atom_site.pdbx_PDB_model_num\nATOM CG ALA A 1 0 0 0 7\nATOM CA ALA A 1 1 0 0 8\n"
+    );
+    let pdb = format!(
+        "MODEL        7\n{}ENDMDL\nMODEL        8\n{}ENDMDL\n",
+        pdb_atom(
+            "ATOM", 1, "CG", ' ', "ALA", 'A', "1", ' ', 0., 0., 0., 1., 0.
+        ),
+        pdb_atom(
+            "ATOM", 1, "CA", ' ', "ALA", 'A', "1", ' ', 1., 0., 0., 1., 0.
+        )
+    );
+    let bcif = build_bcif(
+        2,
+        vec![
+            ("label_atom_id", build_string_array_encoded(&["CG", "CA"])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 2])),
+            ("label_asym_id", build_string_array_encoded(&["A"; 2])),
+            ("label_seq_id", build_int_encoded(&[1; 2])),
+            ("pdbx_PDB_model_num", build_int_encoded(&[7, 8])),
+            ("Cartn_x", build_float_encoded(&[0.0, 1.0])),
+            ("Cartn_y", build_float_encoded(&[0.0; 2])),
+            ("Cartn_z", build_float_encoded(&[0.0; 2])),
+        ],
+    );
+    for bytes in [cif.as_bytes(), pdb.as_bytes(), bcif.as_slice()] {
+        let first = read_structure_from_bytes(bytes, &ReadOptions::strict()).unwrap();
+        assert_eq!(first.structure.models.len(), 1);
+        assert_eq!(first.structure.models[0].num, 7);
+        assert_eq!(first.structure.atom_count(), 0);
+
+        let all = read_structure_from_bytes(bytes, &ReadOptions::strict().model(ModelSelect::All))
+            .unwrap();
+        assert_eq!(all.structure.models.len(), 2);
+        assert_eq!(all.structure.models[1].num, 8);
+        assert_eq!(all.structure.atom_count(), 1);
+
+        assert!(matches!(
+            read_structure_from_bytes(bytes, &ReadOptions::strict().model(ModelSelect::Number(9))),
+            Err(MmCifError::ModelNotFound(9))
+        ));
+    }
+}

@@ -8,7 +8,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use crate::builder::{AtomRecord, StructureBuilder};
+use crate::builder::{AtomGroup, AtomRecord, StructureBuilder, accepts_atom};
 use crate::error::MmCifError;
 use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
@@ -47,22 +47,19 @@ pub(crate) fn parse_bcif(bytes: &[u8], opts: &ReadOptions) -> Result<ParsedStruc
             .ok_or_else(|| MmCifError::parse("BinaryCIF: missing dataBlocks"))?,
         "BinaryCIF.dataBlocks",
     )?;
-    let block = data_blocks
-        .first()
-        .ok_or_else(|| MmCifError::parse("BinaryCIF: empty dataBlocks"))?;
-    let categories = as_array(
-        get_key(block, "categories")
-            .ok_or_else(|| MmCifError::parse("BinaryCIF: missing categories"))?,
-        "DataBlock.categories",
-    )?;
-
-    let atom_site = categories
+    let atom_site = data_blocks
         .iter()
-        .find(|cat| {
-            get_key(cat, "name")
+        .filter_map(|block| get_key(block, "categories"))
+        .filter_map(|categories| as_array(categories, "DataBlock.categories").ok())
+        .flatten()
+        .find(|category| {
+            get_key(category, "name")
                 .and_then(MpValue::as_str)
-                .map(|name| name == "atom_site" || name == "_atom_site")
-                .unwrap_or(false)
+                .is_some_and(|name| {
+                    name.strip_prefix('_')
+                        .unwrap_or(name)
+                        .eq_ignore_ascii_case("atom_site")
+                })
         })
         .ok_or(MmCifError::MissingField("_atom_site"))?;
 
@@ -132,7 +129,11 @@ fn build(
     let group = decoded
         .group_pdb
         .as_ref()
-        .map(|c| map_column(c, Group::Atom, classify_group))
+        .map(|c| {
+            map_column(c, AtomGroup::Atom, |value| {
+                AtomGroup::from_bytes(value.as_bytes())
+            })
+        })
         .transpose()?;
     let atom_name = map_column(
         decoded.label_atom_id.as_ref().unwrap(),
@@ -187,38 +188,27 @@ fn build(
         .transpose()?;
 
     for row in 0..row_count {
-        let het = match group.as_ref().map(|g| g.get(row)) {
-            Some(Group::Hetatm) => true,
-            Some(Group::Other) => continue,
-            _ => false,
-        };
-        if het && !opts.include_polymer_hetatm {
+        let group = group
+            .as_ref()
+            .map_or(AtomGroup::Atom, |column| column.get(row));
+        if group == AtomGroup::Other {
             continue;
         }
-
         let model = model_num.as_ref().and_then(|m| m[row]).unwrap_or(1);
-        if !builder.model_accepted(model) {
+        if !builder.select_model(model) {
             continue;
         }
 
         let Some(name) = atom_name.get(row) else {
             continue;
         };
-        if !opts.atoms.accepts(name) {
-            continue;
-        }
-
         let info = comp.get(row);
-        if het && info.parent.is_none() {
-            continue;
-        }
-
         let seq = match (&seq_id, &auth_seq_id) {
             (Some(s), _) => s[row],
             (None, Some(a)) => a.get(row).as_ref().and_then(AuthorSeqId::numeric),
             (None, None) => None,
         };
-        if het && seq.is_none() {
+        if !accepts_atom(&opts, group, name, seq.is_some(), info.parent) {
             continue;
         }
         let auth_seq = match &auth_seq_id {
@@ -249,15 +239,11 @@ fn build(
                     row + 1
                 )
             };
-            if !opts.lenient {
-                return Err(MmCifError::parse(message()));
-            }
-            builder.warn(None, message());
+            builder.bad_row(None, message())?;
             continue;
         };
 
         builder.push(AtomRecord {
-            model_num: model,
             asym_id,
             auth_asym_id,
             comp_id: info.comp,
@@ -266,7 +252,7 @@ fn build(
             author_seq_id: auth_seq,
             use_author_key: seq_id.is_none(),
             ins_code: ins_code.as_ref().and_then(|c| c.get(row)),
-            het,
+            het: group == AtomGroup::Hetatm,
             name,
             altloc: altloc.as_ref().and_then(|c| c.get(row)),
             x,
@@ -277,26 +263,7 @@ fn build(
         });
     }
 
-    let (structure, warnings) = builder.finish();
-    Ok(ParsedStructure {
-        structure,
-        warnings,
-    })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Group {
-    Atom,
-    Hetatm,
-    Other,
-}
-
-fn classify_group(value: &str) -> Group {
-    match value {
-        "ATOM" => Group::Atom,
-        "HETATM" => Group::Hetatm,
-        _ => Group::Other,
-    }
+    builder.finish()
 }
 
 #[derive(Clone, Copy)]

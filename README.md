@@ -157,9 +157,10 @@ Filtering:
   that is when `label_seq_id` is numeric and the component has a standard
   parent. This keeps `MSE`, `SEP`, `TPO`, `PTR`, `HYP`, `KCX` and around
   a hundred others in the chain, and still drops waters, ions and ligands.
-- Only one model is kept. By default it is the first one in the file, whatever
-  its number, so files numbered from `0` and single-model files numbered `7`
-  both read correctly.
+- By default the first model with coordinate records is selected before atom
+  filtering, even when it ends up empty. Use `ModelSelect::All` to keep all
+  models or `ModelSelect::Number` to select a serial. A missing requested serial
+  returns `ModelNotFound`.
 - Alternate locations: the first conformer of each atom within a residue wins.
   A residue modelled only in conformer `B` survives instead of disappearing.
 - Only atoms in the selected `AtomSet` are kept.
@@ -183,6 +184,7 @@ pub enum MmCifError {          // #[non_exhaustive]: match with a `_` arm
     MissingField(&'static str),
     InvalidChainId(String),
     InvalidModelCount(usize),
+    ModelNotFound(i32),
     UnsupportedFormat(String),
     UnsupportedEncoding(String),
     ResourceLimit(&'static str),
