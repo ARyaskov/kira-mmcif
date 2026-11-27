@@ -331,9 +331,7 @@ struct RowAcc {
     comp_seen: bool,
     parent: Option<ResidueName>,
     asym: ChainId,
-    asym_seen: bool,
     auth_asym: ChainId,
-    auth_asym_seen: bool,
     seq: Option<i32>,
     seq_seen: bool,
     auth_seq: Option<AuthorSeqId>,
@@ -360,9 +358,7 @@ impl Default for RowAcc {
             comp_seen: false,
             parent: None,
             asym: ChainId::EMPTY,
-            asym_seen: false,
             auth_asym: ChainId::EMPTY,
-            auth_asym_seen: false,
             seq: None,
             seq_seen: false,
             auth_seq: None,
@@ -416,20 +412,22 @@ impl RowAcc {
                     && self.parent.is_none()
                     && !opts.polymer_metadata;
             }
-            Field::LabelAsymId => match ChainId::from_bytes(token) {
-                Some(id) => {
-                    self.asym = id;
-                    self.asym_seen = true;
-                }
-                None => self.fail(
-                    line,
-                    format!("invalid label_asym_id: {}", String::from_utf8_lossy(token)),
-                ),
-            },
-            Field::AuthAsymId => {
+            Field::LabelAsymId | Field::AuthAsymId => {
                 if let Some(id) = ChainId::from_bytes(token) {
-                    self.auth_asym = id;
-                    self.auth_asym_seen = true;
+                    match field {
+                        Field::LabelAsymId => self.asym = id,
+                        _ => self.auth_asym = id,
+                    }
+                } else {
+                    let column = if field == Field::LabelAsymId {
+                        "label_asym_id"
+                    } else {
+                        "auth_asym_id"
+                    };
+                    self.fail(
+                        line,
+                        format!("invalid {column}: {}", String::from_utf8_lossy(token)),
+                    );
                 }
             }
             Field::LabelSeqId => {
@@ -550,20 +548,9 @@ impl RowAcc {
             ResidueName::from_label_comp_id_bytes(self.comp.as_bytes())
         };
 
-        let asym_id = if self.asym_seen {
-            self.asym
-        } else {
-            self.auth_asym
-        };
-        let auth_asym_id = if self.auth_asym_seen {
-            self.auth_asym
-        } else {
-            asym_id
-        };
-
         builder.push(AtomRecord {
-            asym_id,
-            auth_asym_id,
+            label_asym_id: self.asym,
+            auth_asym_id: self.auth_asym,
             comp_id: self.comp,
             residue_name,
             seq_id,

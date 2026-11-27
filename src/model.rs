@@ -39,11 +39,11 @@ pub struct Model {
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Chain {
-    /// `_atom_site.label_asym_id`: the entity-based chain id.
+    /// `_atom_site.label_asym_id`, falling back to the author ID when unavailable.
     pub id: ChainId,
     /// `_atom_site.auth_asym_id`: the chain id used by the depositor and by
     /// PyMOL, ChimeraX, DSSP and SIFTS. Falls back to [`Chain::id`] when the
-    /// input has no author column.
+    /// author ID is unavailable.
     pub auth_id: ChainId,
     pub residues: Vec<Residue>,
 }

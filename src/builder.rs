@@ -56,7 +56,7 @@ pub(crate) fn accepts_atom(
 /// One accepted `_atom_site` row, already parsed and filtered.
 #[derive(Debug, Clone)]
 pub(crate) struct AtomRecord {
-    pub asym_id: ChainId,
+    pub label_asym_id: ChainId,
     pub auth_asym_id: ChainId,
     pub comp_id: CompId,
     pub residue_name: ResidueName,
@@ -90,8 +90,22 @@ enum ResiduePosition {
     Author(Option<AuthorSeqId>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ChainKey {
+    Label(ChainId),
+    Author(ChainId),
+}
+
+impl ChainKey {
+    fn id(self) -> ChainId {
+        match self {
+            Self::Label(id) | Self::Author(id) => id,
+        }
+    }
+}
+
 struct ChainBuild {
-    id: ChainId,
+    key: ChainKey,
     auth_id: ChainId,
     residues: Vec<Residue>,
     /// Only consulted when the incoming row does not continue `last_key`, i.e.
@@ -104,7 +118,7 @@ struct ChainBuild {
 struct ModelBuild {
     num: i32,
     chains: Vec<ChainBuild>,
-    chain_index: HashMap<ChainId, u32>,
+    chain_index: HashMap<ChainKey, u32>,
     last_chain: Option<u32>,
 }
 
@@ -179,7 +193,7 @@ impl StructureBuilder {
             .last_model
             .expect("select the model before pushing an atom");
         let model = &mut self.models[model_pos];
-        let chain_pos = model.chain_pos(record.asym_id, record.auth_asym_id);
+        let chain_pos = model.chain_pos(record.label_asym_id, record.auth_asym_id);
         let chain = &mut model.chains[chain_pos as usize];
 
         let key = ResKey {
@@ -266,7 +280,7 @@ impl StructureBuilder {
                 }
                 sort_residues(&mut chain.residues);
                 chains.push(Chain {
-                    id: chain.id,
+                    id: chain.key.id(),
                     auth_id: chain.auth_id,
                     residues: chain.residues,
                 });
@@ -303,25 +317,31 @@ impl StructureBuilder {
 }
 
 impl ModelBuild {
-    fn chain_pos(&mut self, id: ChainId, auth_id: ChainId) -> u32 {
+    fn chain_pos(&mut self, label: ChainId, author: ChainId) -> u32 {
+        let key = if label.is_empty() {
+            ChainKey::Author(author)
+        } else {
+            ChainKey::Label(label)
+        };
+        let auth_id = if author.is_empty() { key.id() } else { author };
         if let Some(pos) = self.last_chain
-            && self.chains[pos as usize].id == id
+            && self.chains[pos as usize].key == key
         {
             return pos;
         }
-        let pos = match self.chain_index.get(&id) {
+        let pos = match self.chain_index.get(&key) {
             Some(&pos) => pos,
             None => {
                 let pos = self.chains.len() as u32;
                 self.chains.push(ChainBuild {
-                    id,
+                    key,
                     auth_id,
                     residues: Vec::new(),
                     index: HashMap::new(),
                     last_key: None,
                     last_pos: 0,
                 });
-                self.chain_index.insert(id, pos);
+                self.chain_index.insert(key, pos);
                 pos
             }
         };

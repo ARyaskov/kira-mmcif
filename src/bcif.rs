@@ -190,12 +190,12 @@ fn build(
     let asym = decoded
         .label_asym_id
         .as_ref()
-        .map(|c| map_column(c, ChainId::EMPTY, chain_from_str))
+        .map(|c| map_column(c, Ok(ChainId::EMPTY), chain_from_str))
         .transpose()?;
     let auth_asym = decoded
         .auth_asym_id
         .as_ref()
-        .map(|c| map_column(c, ChainId::EMPTY, chain_from_str))
+        .map(|c| map_column(c, Ok(ChainId::EMPTY), chain_from_str))
         .transpose()?;
     let altloc = decoded
         .label_alt_id
@@ -262,14 +262,23 @@ fn build(
             None => seq.map(AuthorSeqId::Number),
         };
 
-        let asym_id = match (&asym, &auth_asym) {
-            (Some(a), _) => a.get(row),
-            (None, Some(a)) => a.get(row),
-            (None, None) => ChainId::EMPTY,
-        };
-        let auth_asym_id = match &auth_asym {
-            Some(a) => a.get(row),
-            None => asym_id,
+        let label = asym
+            .as_ref()
+            .map_or(Ok(ChainId::EMPTY), |column| column.get(row));
+        let author = auth_asym
+            .as_ref()
+            .map_or(Ok(ChainId::EMPTY), |column| column.get(row));
+        let (Ok(label_asym_id), Ok(auth_asym_id)) = (label, author) else {
+            let field = if label.is_err() {
+                "label_asym_id"
+            } else {
+                "auth_asym_id"
+            };
+            builder.bad_row(
+                None,
+                format!("BinaryCIF atom_site row {}: invalid {field}", row + 1),
+            )?;
+            continue;
         };
 
         let residue_name = if opts.map_modified_residues {
@@ -290,7 +299,7 @@ fn build(
         };
 
         builder.push(AtomRecord {
-            asym_id,
+            label_asym_id,
             auth_asym_id,
             comp_id: info.comp,
             residue_name,
@@ -340,8 +349,8 @@ impl CompInfo {
     }
 }
 
-fn chain_from_str(value: &str) -> ChainId {
-    ChainId::from_bytes(value.as_bytes()).unwrap_or(ChainId::EMPTY)
+fn chain_from_str(value: &str) -> Result<ChainId, ()> {
+    ChainId::from_bytes(value.as_bytes()).ok_or(())
 }
 
 fn first_char(value: &str) -> Option<u8> {

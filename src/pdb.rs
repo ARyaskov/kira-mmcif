@@ -142,7 +142,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
         };
 
         builder.push(AtomRecord {
-            asym_id: chain_id,
+            label_asym_id: chain_id,
             auth_asym_id: chain_id,
             comp_id,
             residue_name,

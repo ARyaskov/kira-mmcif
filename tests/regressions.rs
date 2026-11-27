@@ -1229,3 +1229,46 @@ fn author_identifier_literal_null_marker_survives_exchange() {
     );
     assert_eq!(ir.residues[1].author_seq_id, None);
 }
+
+#[test]
+fn chain_fallback_is_per_row_and_does_not_hide_invalid_ids() {
+    let long = "ABCDEFGHIJKLMNOP";
+    let cif = format!(
+        "{HDR}_atom_site.auth_asym_id\nATOM N ALA . 1 1 0 0 A\nATOM N ALA ? 1 2 0 0 B\nATOM N ALA A 1 3 0 0 C\nATOM N ALA D 1 4 0 0 {long}\n"
+    );
+    let bcif = build_bcif(
+        4,
+        vec![
+            ("label_atom_id", build_string_array_encoded(&["N"; 4])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 4])),
+            (
+                "label_asym_id",
+                build_string_array_encoded(&[".", "?", "A", "D"]),
+            ),
+            (
+                "auth_asym_id",
+                build_string_array_encoded(&["A", "B", "C", long]),
+            ),
+            ("label_seq_id", build_int_encoded(&[1; 4])),
+            ("Cartn_x", build_int_encoded(&[1, 2, 3, 4])),
+            ("Cartn_y", build_int_encoded(&[0; 4])),
+            ("Cartn_z", build_int_encoded(&[0; 4])),
+        ],
+    );
+    for bytes in [cif.as_bytes(), &bcif] {
+        let parsed = read_structure_from_bytes(bytes, &ReadOptions::default()).unwrap();
+        let chains = &parsed.structure.models[0].chains;
+        let ids: Vec<_> = chains
+            .iter()
+            .map(|chain| (chain.id.as_str(), chain.auth_id.as_str()))
+            .collect();
+        assert_eq!(ids, [("A", "A"), ("B", "B"), ("A", "C")]);
+        assert_eq!(parsed.structure.atom_count(), 3);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.warnings[0].message.contains("invalid auth_asym_id"));
+        assert!(matches!(
+            read_structure_from_bytes(bytes, &ReadOptions::strict()),
+            Err(MmCifError::Parse(_))
+        ));
+    }
+}
