@@ -9,7 +9,7 @@ use std::io::BufRead;
 
 use crate::builder::{AtomRecord, StructureBuilder};
 use crate::error::MmCifError;
-use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{parse_f32, parse_hybrid36, parse_i32, trim_ascii};
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -144,7 +144,8 @@ pub(crate) fn parse_pdb<R: BufRead>(
             comp_id,
             residue_name,
             seq_id,
-            auth_seq_id: seq_id,
+            author_seq_id: seq_id.map(AuthorSeqId::Number),
+            use_author_key: true,
             ins_code,
             het,
             name,

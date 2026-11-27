@@ -60,11 +60,60 @@ pub struct Residue {
     pub seq_id: Option<i32>,
     /// `auth_seq_id` (PDB `resSeq`), the numbering used in the literature.
     pub auth_seq_id: Option<i32>,
+    /// Author identifier before numeric conversion.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub author_seq_id: Option<AuthorSeqId>,
     /// `pdbx_PDB_ins_code` (PDB `iCode`), e.g. `b'A'` in antibody numbering.
     pub ins_code: Option<u8>,
     /// The row was a `HETATM`, i.e. a modified or non-standard component.
     pub het: bool,
     pub atoms: SmallVec<[Atom; 4]>,
+}
+
+/// An author-assigned residue identifier. Noncanonical numbers retain their original spelling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(untagged)
+)]
+pub enum AuthorSeqId {
+    Number(i32),
+    Text(std::sync::Arc<str>),
+}
+
+impl AuthorSeqId {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || crate::numeric::is_null(bytes) {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if !text.starts_with('+')
+            && text != "-0"
+            && (digits.len() == 1 || !digits.starts_with('0'))
+            && let Ok(number) = text.parse()
+        {
+            return Some(Self::Number(number));
+        }
+        Some(Self::Text(text.into()))
+    }
+
+    pub fn numeric(&self) -> Option<i32> {
+        match self {
+            Self::Number(value) => Some(*value),
+            Self::Text(value) => value.parse().ok(),
+        }
+    }
+}
+
+impl std::fmt::Display for AuthorSeqId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(value) => value.fmt(f),
+            Self::Text(value) => f.write_str(value),
+        }
+    }
 }
 
 impl Residue {

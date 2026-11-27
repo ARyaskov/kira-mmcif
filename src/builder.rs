@@ -10,12 +10,12 @@ use smallvec::SmallVec;
 
 use crate::error::Warning;
 use crate::model::{
-    Atom, AtomName, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
+    Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
 };
 use crate::options::{ModelSelect, ReadOptions};
 
 /// One accepted `_atom_site` row, already parsed and filtered.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct AtomRecord {
     pub model_num: i32,
     pub asym_id: ChainId,
@@ -23,7 +23,8 @@ pub(crate) struct AtomRecord {
     pub comp_id: CompId,
     pub residue_name: ResidueName,
     pub seq_id: Option<i32>,
-    pub auth_seq_id: Option<i32>,
+    pub author_seq_id: Option<AuthorSeqId>,
+    pub use_author_key: bool,
     pub ins_code: Option<u8>,
     pub het: bool,
     pub name: AtomName,
@@ -38,11 +39,17 @@ pub(crate) struct AtomRecord {
 /// Residue identity. Two rows belong to the same residue when every component
 /// matches, which is what the mmCIF dictionary means by a residue and what
 /// gemmi and biotite use.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ResKey {
-    seq_id: Option<i32>,
+    position: ResiduePosition,
     ins_code: Option<u8>,
     comp_id: CompId,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ResiduePosition {
+    Label(i32),
+    Author(Option<AuthorSeqId>),
 }
 
 struct ChainBuild {
@@ -126,7 +133,10 @@ impl StructureBuilder {
         let chain = &mut model.chains[chain_pos as usize];
 
         let key = ResKey {
-            seq_id: record.seq_id,
+            position: match record.seq_id {
+                Some(seq) if !record.use_author_key => ResiduePosition::Label(seq),
+                _ => ResiduePosition::Author(record.author_seq_id.clone()),
+            },
             ins_code: record.ins_code,
             comp_id: record.comp_id,
         };
@@ -242,7 +252,7 @@ impl ChainBuild {
     fn residue_pos(&mut self, key: ResKey, record: &AtomRecord) -> u32 {
         // Rows of one residue are contiguous in every well-formed file, so this
         // is the path that runs once per atom.
-        if self.last_key == Some(key) {
+        if self.last_key.as_ref() == Some(&key) {
             return self.last_pos;
         }
         let pos = match self.index.get(&key) {
@@ -256,12 +266,13 @@ impl ChainBuild {
                     name: record.residue_name,
                     comp_id: record.comp_id,
                     seq_id: record.seq_id,
-                    auth_seq_id: record.auth_seq_id,
+                    auth_seq_id: record.author_seq_id.as_ref().and_then(AuthorSeqId::numeric),
+                    author_seq_id: record.author_seq_id.clone(),
                     ins_code: record.ins_code,
                     het: record.het,
                     atoms: SmallVec::new(),
                 });
-                self.index.insert(key, pos);
+                self.index.insert(key.clone(), pos);
                 pos
             }
         };

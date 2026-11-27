@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::builder::{AtomRecord, StructureBuilder};
 use crate::error::MmCifError;
-use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::parse_f32 as parse_f32_bytes;
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -173,7 +173,7 @@ fn build(
     let auth_seq_id = decoded
         .auth_seq_id
         .as_ref()
-        .map(|c| to_opt_i32(c, row_count))
+        .map(|c| map_column(c, None, |value| AuthorSeqId::from_bytes(value.as_bytes())))
         .transpose()?;
     let x = to_f32(decoded.cartn_x.as_ref().unwrap())?;
     let y = to_f32(decoded.cartn_y.as_ref().unwrap())?;
@@ -215,15 +215,15 @@ fn build(
 
         let seq = match (&seq_id, &auth_seq_id) {
             (Some(s), _) => s[row],
-            (None, Some(a)) => a[row],
+            (None, Some(a)) => a.get(row).as_ref().and_then(AuthorSeqId::numeric),
             (None, None) => None,
         };
         if het && seq.is_none() {
             continue;
         }
         let auth_seq = match &auth_seq_id {
-            Some(a) => a[row],
-            None => seq,
+            Some(a) => a.get(row),
+            None => seq.map(AuthorSeqId::Number),
         };
 
         let asym_id = match (&asym, &auth_asym) {
@@ -263,7 +263,8 @@ fn build(
             comp_id: info.comp,
             residue_name,
             seq_id: seq,
-            auth_seq_id: auth_seq,
+            author_seq_id: auth_seq,
+            use_author_key: seq_id.is_none(),
             ins_code: ins_code.as_ref().and_then(|c| c.get(row)),
             het,
             name,
@@ -399,26 +400,29 @@ struct MappedColumn<'a, T> {
     null: T,
 }
 
-impl<T: Copy> MappedColumn<'_, T> {
+impl<T: Clone> MappedColumn<'_, T> {
     #[inline]
     fn get(&self, row: usize) -> T {
         if let Some(mask) = self.mask
             && matches!(mask.get(row).copied().unwrap_or(0), 1 | 2)
         {
-            return self.null;
+            return self.null.clone();
         }
         let index = match self.indices {
             Some(indices) => match indices.get(row).copied() {
                 Some(i) if i >= 0 => i as usize,
-                _ => return self.null,
+                _ => return self.null.clone(),
             },
             None => row,
         };
-        self.table.get(index).copied().unwrap_or(self.null)
+        self.table
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| self.null.clone())
     }
 }
 
-fn map_column<'a, T: Copy>(
+fn map_column<'a, T>(
     column: &'a DecodedColumn,
     null: T,
     convert: impl Fn(&str) -> T,

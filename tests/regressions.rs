@@ -887,3 +887,46 @@ fn coordinate_validation_distinguishes_missing_nonfinite_and_zero() {
         ));
     }
 }
+
+#[test]
+fn author_identifiers_distinguish_residues_without_label_numbers() {
+    let cif = format!(
+        "{HDR}_atom_site.auth_seq_id\nATOM N ALA A . 0 0 0 001\nATOM N ALA A . 1 0 0 A12\nATOM CA ALA A . 2 0 0 001\n"
+    );
+    let bcif = build_bcif(
+        3,
+        vec![
+            (
+                "label_atom_id",
+                build_string_array_encoded(&["N", "N", "CA"]),
+            ),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 3])),
+            ("label_asym_id", build_string_array_encoded(&["A"; 3])),
+            ("label_seq_id", build_string_array_encoded(&["."; 3])),
+            (
+                "auth_seq_id",
+                build_string_array_encoded(&["001", "A12", "001"]),
+            ),
+            ("Cartn_x", build_float_encoded(&[0.0, 1.0, 2.0])),
+            ("Cartn_y", build_float_encoded(&[0.0; 3])),
+            ("Cartn_z", build_float_encoded(&[0.0; 3])),
+        ],
+    );
+    for bytes in [cif.as_bytes(), bcif.as_slice()] {
+        let parsed = read_structure_from_bytes(bytes, &ReadOptions::strict()).unwrap();
+        let residues = &parsed.structure.models[0].chains[0].residues;
+        assert_eq!(residues.len(), 2);
+        assert_eq!(residues[0].atoms.len(), 2);
+        assert_eq!(residues[0].auth_seq_id, Some(1));
+        assert_eq!(residues[1].auth_seq_id, None);
+        let ir = kira_mmcif::ProteinIR::try_from(&parsed.structure).unwrap();
+        assert_eq!(
+            ir.residues[0].author_seq_id.as_ref().unwrap().to_string(),
+            "001"
+        );
+        assert_eq!(
+            ir.residues[1].author_seq_id.as_ref().unwrap().to_string(),
+            "A12"
+        );
+    }
+}

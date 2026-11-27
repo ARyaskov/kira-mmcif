@@ -1,4 +1,4 @@
-use crate::model::{AtomName, ChainId, CompId, Structure};
+use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, Structure};
 
 /// Flat, cache-friendly view of a single model. This is the stable contract for
 /// downstream analysis pipelines.
@@ -47,6 +47,9 @@ pub struct ResidueIR {
     /// `auth_seq_id`, the numbering used by PyMOL, DSSP and the literature.
     /// `i32::MIN` reserved for missing.
     pub auth_residue_number: i32,
+    /// Complete author identifier, including nonnumeric values.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub author_seq_id: Option<AuthorSeqId>,
     /// `pdbx_PDB_ins_code`; `0` when absent.
     pub ins_code: u8,
     /// The residue came from `HETATM` rows, i.e. it is a modified component.
@@ -145,6 +148,7 @@ impl TryFrom<&Structure> for ProteinIR {
                     comp_id: residue.comp_id,
                     residue_number: residue.seq_id.unwrap_or(i32::MIN),
                     auth_residue_number: residue.auth_seq_id.unwrap_or(i32::MIN),
+                    author_seq_id: residue.author_seq_id.clone(),
                     ins_code: residue.ins_code.unwrap_or(0),
                     het: residue.het,
                     atom_offset,

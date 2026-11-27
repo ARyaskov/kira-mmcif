@@ -44,5 +44,7 @@ pub use formats::{
     read_structure_from_bytes, read_structure_with_format, read_structure_with_options,
 };
 pub use ir::{AtomSoA, ChainIR, ProteinIR, ResidueIR};
-pub use model::{Atom, AtomName, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure};
+pub use model::{
+    Atom, AtomName, AuthorSeqId, Chain, ChainId, CompId, Model, Residue, ResidueName, Structure,
+};
 pub use options::{AtomSet, ModelSelect, ParsedStructure, ReadOptions};

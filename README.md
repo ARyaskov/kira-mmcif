@@ -85,7 +85,8 @@ pub struct Residue {
     pub name: ResidueName,          // MSE is reported as MET
     pub comp_id: CompId,            // ... and the original id is kept here
     pub seq_id: Option<i32>,        // label_seq_id
-    pub auth_seq_id: Option<i32>,   // auth_seq_id
+    pub auth_seq_id: Option<i32>,   // numeric projection of auth_seq_id
+    pub author_seq_id: Option<AuthorSeqId>, // complete author identifier
     pub ins_code: Option<u8>,       // pdbx_PDB_ins_code
     pub het: bool,
     pub atoms: SmallVec<[Atom; 4]>,
@@ -134,7 +135,7 @@ pub struct AtomSoA {
 ```
 
 `ResidueIR` carries `chain_id`, `comp_id`, `residue_name`, `residue_number`,
-`auth_residue_number`, `ins_code`, `het`, `atom_offset`, `atom_count` and the
+`auth_residue_number`, `author_seq_id`, `ins_code`, `het`, `atom_offset`, `atom_count` and the
 `has_n` / `has_ca` / `has_c` / `has_o` flags. `ChainIR` carries `chain_id`,
 `auth_chain_id` and the half-open range `[residue_start, residue_end)`.
 `ProteinIR::try_from` requires exactly one model.

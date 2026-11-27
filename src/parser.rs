@@ -1,6 +1,6 @@
 use crate::builder::{AtomRecord, StructureBuilder};
 use crate::error::MmCifError;
-use crate::model::{AtomName, ChainId, CompId, ResidueName};
+use crate::model::{AtomName, AuthorSeqId, ChainId, CompId, ResidueName};
 use crate::numeric::{is_null, parse_f32, parse_i32};
 use crate::options::{ParsedStructure, ReadOptions};
 use crate::residues::standard_parent_bytes;
@@ -343,7 +343,7 @@ struct RowAcc {
     auth_asym_seen: bool,
     seq: Option<i32>,
     seq_seen: bool,
-    auth_seq: Option<i32>,
+    auth_seq: Option<AuthorSeqId>,
     auth_seq_seen: bool,
     ins: Option<u8>,
     x: f32,
@@ -460,11 +460,7 @@ impl RowAcc {
             }
             Field::AuthSeqId => {
                 self.auth_seq_seen = true;
-                self.auth_seq = if is_null(token) {
-                    None
-                } else {
-                    parse_i32(token)
-                };
+                self.auth_seq = AuthorSeqId::from_bytes(token);
             }
             Field::InsCode => {
                 self.ins = if is_null(token) || token.is_empty() {
@@ -564,12 +560,12 @@ impl RowAcc {
         let seq_id = if self.seq_seen {
             self.seq
         } else {
-            self.auth_seq
+            self.auth_seq.as_ref().and_then(AuthorSeqId::numeric)
         };
-        let auth_seq_id = if self.auth_seq_seen {
-            self.auth_seq
+        let author_seq_id = if self.auth_seq_seen {
+            self.auth_seq.take()
         } else {
-            seq_id
+            seq_id.map(AuthorSeqId::Number)
         };
 
         if self.het {
@@ -607,7 +603,8 @@ impl RowAcc {
             comp_id: self.comp,
             residue_name,
             seq_id,
-            auth_seq_id,
+            author_seq_id,
+            use_author_key: !self.seq_seen,
             ins_code: self.ins,
             het: self.het,
             name,
