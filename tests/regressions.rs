@@ -1272,3 +1272,84 @@ fn chain_fallback_is_per_row_and_does_not_hide_invalid_ids() {
         ));
     }
 }
+
+#[test]
+fn binary_cif_integer_columns_validate_fractional_overflow_and_missing_values() {
+    fn byte_array(kind: i64, data: Vec<u8>) -> Msg {
+        msg_map(vec![
+            (
+                "encoding",
+                Msg::Array(vec![msg_map(vec![
+                    ("kind", Msg::Str("ByteArray".into())),
+                    ("type", Msg::Int(kind)),
+                ])]),
+            ),
+            ("data", Msg::Bin(data)),
+        ])
+    }
+
+    for (field, encoded, expected_seq) in [
+        (
+            "label_seq_id",
+            byte_array(
+                33,
+                [1.000_000_01f64, 2147483648.0, f64::NAN]
+                    .into_iter()
+                    .flat_map(f64::to_le_bytes)
+                    .collect(),
+            ),
+            None,
+        ),
+        (
+            "label_seq_id",
+            byte_array(
+                6,
+                [u32::MAX, 2147483648, u32::MAX]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            ),
+            None,
+        ),
+        (
+            "pdbx_PDB_model_num",
+            build_string_array_encoded(&["1.5", "2147483648", "ignored"]),
+            Some(1),
+        ),
+    ] {
+        let mut columns: Vec<_> = vec![
+            ("label_atom_id", build_string_array_encoded(&["N"; 3])),
+            ("label_comp_id", build_string_array_encoded(&["ALA"; 3])),
+            ("label_asym_id", build_string_array_encoded(&["A"; 3])),
+            ("auth_seq_id", build_int_encoded(&[1; 3])),
+            ("Cartn_x", build_int_encoded(&[1, 2, 3])),
+            ("Cartn_y", build_int_encoded(&[0; 3])),
+            ("Cartn_z", build_int_encoded(&[0; 3])),
+        ]
+        .into_iter()
+        .map(|(name, data)| msg_map(vec![("name", Msg::Str(name.into())), ("data", data)]))
+        .collect();
+        columns.push(msg_map(vec![
+            ("name", Msg::Str(field.into())),
+            ("data", encoded),
+            ("mask", build_int_encoded(&[0, 0, 2])),
+        ]));
+        let bcif = build_bcif_columns(3, columns);
+        let parsed = read_bcif_from_bytes(&bcif, &ReadOptions::default()).unwrap();
+        assert_eq!(parsed.structure.atom_count(), 1);
+        let residue = &parsed.structure.models[0].chains[0].residues[0];
+        assert_eq!(residue.atoms[0].x, 3.0);
+        assert_eq!(residue.seq_id, expected_seq);
+        assert_eq!(parsed.warnings.len(), 2);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .all(|warning| warning.message.contains(field))
+        );
+        assert!(matches!(
+            read_bcif_from_bytes(&bcif, &ReadOptions::strict()),
+            Err(MmCifError::Parse(_))
+        ));
+    }
+}

@@ -211,7 +211,7 @@ fn build(
     let seq_id = decoded
         .label_seq_id
         .as_ref()
-        .map(|c| to_opt_i32(c, row_count))
+        .map(IntegerColumn::new)
         .transpose()?;
     let auth_seq_id = decoded
         .auth_seq_id
@@ -230,7 +230,7 @@ fn build(
     let model_num = decoded
         .model_num
         .as_ref()
-        .map(|c| to_opt_i32(c, row_count))
+        .map(IntegerColumn::new)
         .transpose()?;
 
     for row in 0..row_count {
@@ -240,7 +240,16 @@ fn build(
         if group == AtomGroup::Other {
             continue;
         }
-        let model = model_num.as_ref().and_then(|m| m[row]).unwrap_or(1);
+        let model = match model_num
+            .as_ref()
+            .map_or(Ok(None), |column| column.get(row))
+        {
+            Ok(model) => model.unwrap_or(1),
+            Err(()) => {
+                invalid_integer(&mut builder, row, "pdbx_PDB_model_num")?;
+                continue;
+            }
+        };
         if !builder.select_model(model) {
             continue;
         }
@@ -250,7 +259,13 @@ fn build(
         };
         let info = comp.get(row);
         let seq = match (&seq_id, &auth_seq_id) {
-            (Some(s), _) => s[row],
+            (Some(column), _) => match column.get(row) {
+                Ok(value) => value,
+                Err(()) => {
+                    invalid_integer(&mut builder, row, "label_seq_id")?;
+                    continue;
+                }
+            },
             (None, Some(a)) => a.get(row).as_ref().and_then(AuthorSeqId::numeric),
             (None, None) => None,
         };
@@ -459,11 +474,25 @@ fn map_column<'a, T>(
             (
                 values
                     .iter()
-                    .map(|v| convert(format_i32(*v, &mut buf)))
+                    .map(|v| convert(format_integer(i64::from(*v), &mut buf)))
                     .collect::<Vec<_>>(),
                 None,
             )
         }
+        DecodedData::WideInts(values) => {
+            let mut buf = itoa_buf();
+            (
+                values
+                    .iter()
+                    .map(|&v| convert(format_integer(v, &mut buf)))
+                    .collect(),
+                None,
+            )
+        }
+        DecodedData::Doubles(values) => (
+            values.iter().map(|v| convert(&v.to_string())).collect(),
+            None,
+        ),
         DecodedData::Floats(values) => (
             values
                 .iter()
@@ -485,16 +514,16 @@ fn map_column<'a, T>(
     })
 }
 
-fn itoa_buf() -> [u8; 16] {
-    [0u8; 16]
+fn itoa_buf() -> [u8; 20] {
+    [0u8; 20]
 }
 
-fn format_i32(value: i32, buf: &mut [u8; 16]) -> &str {
+fn format_integer(value: i64, buf: &mut [u8; 20]) -> &str {
     use std::io::Write as _;
     let mut cursor = std::io::Cursor::new(&mut buf[..]);
     let _ = write!(cursor, "{value}");
     let len = cursor.position() as usize;
-    // SAFETY: the decimal formatting of an i32 is ASCII.
+    // SAFETY: the decimal formatting of an i64 is ASCII.
     unsafe { std::str::from_utf8_unchecked(&buf[..len]) }
 }
 
@@ -520,6 +549,8 @@ fn to_f32(column: &DecodedColumn) -> Result<FloatColumn<'_>, MmCifError> {
     let values = match &column.data {
         DecodedData::Floats(values) => Cow::Borrowed(values.as_slice()),
         DecodedData::Ints(values) => Cow::Owned(values.iter().map(|v| *v as f32).collect()),
+        DecodedData::WideInts(values) => Cow::Owned(values.iter().map(|v| *v as f32).collect()),
+        DecodedData::Doubles(values) => Cow::Owned(values.iter().map(|v| *v as f32).collect()),
         DecodedData::Strings(strings) => {
             let table: Vec<f32> = strings
                 .dict
@@ -546,43 +577,80 @@ fn to_f32(column: &DecodedColumn) -> Result<FloatColumn<'_>, MmCifError> {
     })
 }
 
-fn to_opt_i32(column: &DecodedColumn, row_count: usize) -> Result<Vec<Option<i32>>, MmCifError> {
-    let mut out: Vec<Option<i32>> = match &column.data {
-        DecodedData::Ints(values) => values.iter().map(|v| Some(*v)).collect(),
-        DecodedData::Floats(values) => values.iter().map(|v| Some(*v as i32)).collect(),
-        DecodedData::Strings(strings) => {
-            let table: Vec<Option<i32>> = strings
+fn invalid_integer(
+    builder: &mut StructureBuilder,
+    row: usize,
+    field: &str,
+) -> Result<(), MmCifError> {
+    builder.bad_row(
+        None,
+        format!("BinaryCIF atom_site row {}: invalid {field}", row + 1),
+    )
+}
+
+type IntegerValue = Result<Option<i32>, ()>;
+
+struct IntegerColumn<'a> {
+    column: &'a DecodedColumn,
+    dictionary: Vec<IntegerValue>,
+}
+
+impl<'a> IntegerColumn<'a> {
+    fn new(column: &'a DecodedColumn) -> Result<Self, MmCifError> {
+        let dictionary = match &column.data {
+            DecodedData::Strings(strings) => strings
                 .dict
                 .iter()
-                .map(|s| crate::numeric::parse_i32(s.as_bytes()))
-                .collect();
-            strings
-                .indices
-                .iter()
-                .map(|&i| {
-                    if i < 0 {
-                        None
+                .map(|value| {
+                    let bytes = value.as_bytes();
+                    if crate::numeric::is_null(bytes) {
+                        Ok(None)
+                    } else if let Ok(value) = value.parse::<i32>() {
+                        Ok(Some(value))
                     } else {
-                        table.get(i as usize).copied().flatten()
+                        checked_float_integer(value.parse::<f64>().map_err(|_| ())?)
                     }
                 })
-                .collect()
-        }
-        DecodedData::Bytes(_) => {
-            return Err(MmCifError::parse(
-                "BinaryCIF: cannot interpret byte column as integer",
-            ));
-        }
-    };
-    out.resize(row_count, None);
-    if let Some(mask) = &column.mask {
-        for (row, value) in out.iter_mut().enumerate() {
-            if matches!(mask.get(row).copied().unwrap_or(0), 1 | 2) {
-                *value = None;
+                .collect(),
+            DecodedData::Bytes(_) => {
+                return Err(MmCifError::parse(
+                    "BinaryCIF: byte column has no numeric encoding",
+                ));
             }
+            _ => Vec::new(),
+        };
+        Ok(Self { column, dictionary })
+    }
+
+    fn get(&self, row: usize) -> IntegerValue {
+        if self
+            .column
+            .mask
+            .as_ref()
+            .is_some_and(|mask| matches!(mask[row], 1 | 2))
+        {
+            return Ok(None);
+        }
+        match &self.column.data {
+            DecodedData::Ints(values) => Ok(Some(values[row])),
+            DecodedData::WideInts(values) => i32::try_from(values[row]).map(Some).map_err(|_| ()),
+            DecodedData::Floats(values) => checked_float_integer(f64::from(values[row])),
+            DecodedData::Doubles(values) => checked_float_integer(values[row]),
+            DecodedData::Strings(strings) => match strings.indices[row] {
+                -1 => Ok(None),
+                index => self.dictionary.get(index as usize).copied().ok_or(())?,
+            },
+            DecodedData::Bytes(_) => Err(()),
         }
     }
-    Ok(out)
+}
+
+fn checked_float_integer(value: f64) -> IntegerValue {
+    if value.fract() == 0.0 && (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
+        Ok(Some(value as i32))
+    } else {
+        Err(())
+    }
 }
 
 fn decode_column(column: &MpValue, row_count: usize) -> Result<DecodedColumn, MmCifError> {
@@ -641,19 +709,20 @@ fn decode_raw_data(data: &MpValue) -> Result<DecodedData, MmCifError> {
                     .collect();
                 let indices = (0..dict.len() as i32).collect();
                 Ok(DecodedData::Strings(StringColumn { dict, indices }))
-            } else if items.iter().all(|v| v.as_i64().is_some()) {
+            } else if items
+                .iter()
+                .all(|v| v.as_i64().is_some_and(|value| i32::try_from(value).is_ok()))
+            {
                 Ok(DecodedData::Ints(
-                    items
-                        .iter()
-                        .map(|v| v.as_i64().unwrap_or(0) as i32)
-                        .collect(),
+                    items.iter().map(|v| v.as_i64().unwrap() as i32).collect(),
+                ))
+            } else if items.iter().all(|v| v.as_i64().is_some()) {
+                Ok(DecodedData::WideInts(
+                    items.iter().map(|v| v.as_i64().unwrap()).collect(),
                 ))
             } else if items.iter().all(|v| v.as_f64().is_some()) {
-                Ok(DecodedData::Floats(
-                    items
-                        .iter()
-                        .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                        .collect(),
+                Ok(DecodedData::Doubles(
+                    items.iter().map(|v| v.as_f64().unwrap()).collect(),
                 ))
             } else {
                 Err(MmCifError::parse(
@@ -731,10 +800,10 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
         6 => {
             check(4)?;
             let (chunks, _) = bytes.as_chunks::<4>();
-            Ok(DecodedData::Ints(
+            Ok(DecodedData::WideInts(
                 chunks
                     .iter()
-                    .map(|c| u32::from_le_bytes(*c) as i32)
+                    .map(|c| i64::from(u32::from_le_bytes(*c)))
                     .collect(),
             ))
         }
@@ -748,11 +817,8 @@ fn decode_byte_array(data: DecodedData, encoding: &MpValue) -> Result<DecodedDat
         33 => {
             check(8)?;
             let (chunks, _) = bytes.as_chunks::<8>();
-            Ok(DecodedData::Floats(
-                chunks
-                    .iter()
-                    .map(|c| f64::from_le_bytes(*c) as f32)
-                    .collect(),
+            Ok(DecodedData::Doubles(
+                chunks.iter().map(|c| f64::from_le_bytes(*c)).collect(),
             ))
         }
         other => Err(MmCifError::UnsupportedEncoding(format!(
@@ -990,7 +1056,9 @@ struct StringColumn {
 enum DecodedData {
     Bytes(Vec<u8>),
     Ints(Vec<i32>),
+    WideInts(Vec<i64>),
     Floats(Vec<f32>),
+    Doubles(Vec<f64>),
     Strings(StringColumn),
 }
 
@@ -999,7 +1067,9 @@ impl DecodedData {
         match self {
             Self::Bytes(v) => v.len(),
             Self::Ints(v) => v.len(),
+            Self::WideInts(v) => v.len(),
             Self::Floats(v) => v.len(),
+            Self::Doubles(v) => v.len(),
             Self::Strings(v) => v.indices.len(),
         }
     }
@@ -1017,6 +1087,13 @@ impl DecodedData {
     fn into_ints(self) -> Result<Vec<i32>, MmCifError> {
         match self {
             Self::Ints(v) => Ok(v),
+            Self::WideInts(v) => v
+                .into_iter()
+                .map(|item| {
+                    i32::try_from(item)
+                        .map_err(|_| MmCifError::parse("BinaryCIF: integer encoding exceeds i32"))
+                })
+                .collect(),
             _ => Err(MmCifError::parse(
                 "BinaryCIF: expected integers but got another data kind",
             )),
