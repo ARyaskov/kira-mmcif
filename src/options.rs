@@ -67,6 +67,12 @@ pub struct ReadLimits {
     pub max_decoded_bytes: Option<usize>,
     /// Maximum bytes of a physical text line or a multiline CIF value.
     pub max_text_record_bytes: Option<usize>,
+    /// Models selected for assembly.
+    pub max_models: Option<usize>,
+    /// Residues inserted into the structure across all selected models.
+    pub max_residues: Option<usize>,
+    /// Atoms inserted across all selected models, including alternate candidates.
+    pub max_atoms: Option<usize>,
 }
 
 impl Default for ReadLimits {
@@ -75,6 +81,9 @@ impl Default for ReadLimits {
             max_input_bytes: Some(1024 * 1024 * 1024),
             max_decoded_bytes: Some(1024 * 1024 * 1024),
             max_text_record_bytes: Some(16 * 1024 * 1024),
+            max_models: Some(10_000),
+            max_residues: Some(10_000_000),
+            max_atoms: Some(50_000_000),
         }
     }
 }

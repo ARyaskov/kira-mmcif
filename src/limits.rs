@@ -108,3 +108,26 @@ impl DecodeBudget {
         Ok(())
     }
 }
+
+pub(crate) fn check_count(
+    count: usize,
+    max: Option<usize>,
+    stage: &'static str,
+) -> Result<(), MmCifError> {
+    if max.is_some_and(|max| count > max) {
+        return Err(MmCifError::ResourceLimit(stage));
+    }
+    Ok(())
+}
+
+pub(crate) fn charge_one(
+    remaining: &mut Option<usize>,
+    stage: &'static str,
+) -> Result<(), MmCifError> {
+    if let Some(remaining) = remaining {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(MmCifError::ResourceLimit(stage))?;
+    }
+    Ok(())
+}

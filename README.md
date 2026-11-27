@@ -249,10 +249,13 @@ than an allocation the size of the header claims.
 
 ### Resource limits
 
-`ReadOptions::limits(ReadLimits { ... })` configures three per-read limits.
+`ReadOptions::limits(ReadLimits { ... })` configures per-read budgets.
 The defaults allow 1 GiB of uncompressed input, 1 GiB of cumulative logical
 BinaryCIF decode allocations, and 16 MiB for a physical text line or a
-multiline CIF value. Set a field to `None` to disable that budget. Blocks
+multiline CIF value. Assembly defaults allow 10,000 models, 10,000,000 residues
+and 50,000,000 atoms, including alternate candidates before selection.
+`ProteinIR::from_structure_with_limits` lets callers apply limits to the flat
+copy as well. Set a field to `None` to disable that budget. Blocks
 beyond an early stopping point do not count for plain streams. Gzip streams
 also count any bytes read while verifying trailers. The BinaryCIF budget
 counts intermediate buffers cumulatively and does not represent peak RSS or

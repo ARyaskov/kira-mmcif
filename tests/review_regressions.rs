@@ -419,3 +419,52 @@ fn malformed_modelcif_rows_are_located_and_counted_after_warning_cap() {
     assert_eq!(lenient.stats.malformed_coordinate_rows, 0);
     assert_eq!(lenient.stats.warnings_suppressed, 2);
 }
+
+#[test]
+fn assembled_output_budgets_apply_before_selection_and_flattening() {
+    let cif = format!(
+        "{HDR}_atom_site.pdbx_PDB_model_num\n_atom_site.label_alt_id\n\
+        ATOM CA ALA A 1 1 0 0 1 A\nATOM CA ALA A 1 2 0 0 1 B\n\
+        ATOM CA GLY A 2 3 0 0 1 .\nATOM CA ALA A 1 4 0 0 2 .\n"
+    );
+    let baseline = ReadOptions::strict()
+        .model(ModelSelect::All)
+        .altloc(AltlocSelect::FirstResidue);
+    for (limits, expected) in [
+        (
+            ReadLimits {
+                max_atoms: Some(1),
+                ..ReadLimits::default()
+            },
+            "assembled atoms",
+        ),
+        (
+            ReadLimits {
+                max_residues: Some(1),
+                ..ReadLimits::default()
+            },
+            "assembled residues",
+        ),
+        (
+            ReadLimits {
+                max_models: Some(1),
+                ..ReadLimits::default()
+            },
+            "assembled models",
+        ),
+    ] {
+        let opts = baseline.clone().limits(limits);
+        assert!(
+            matches!(read_mmcif_from(cif.as_bytes(), &opts), Err(MmCifError::ResourceLimit(stage)) if stage == expected)
+        );
+    }
+    let one = read_mmcif_from(cif.as_bytes(), &baseline.model(ModelSelect::First)).unwrap();
+    let limits = ReadLimits {
+        max_atoms: Some(1),
+        ..ReadLimits::default()
+    };
+    assert!(matches!(
+        ProteinIR::from_structure_with_limits(&one.structure, limits),
+        Err(MmCifError::ResourceLimit("ProteinIR atoms"))
+    ));
+}

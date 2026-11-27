@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use smallvec::SmallVec;
 
 use crate::error::{MmCifError, Warning};
+use crate::limits::{charge_one, check_count};
 use crate::metadata::{MetadataOrigin, MetadataTables};
 use crate::model::{
     AltlocId, Atom, AtomName, AtomValuePresence, AuthorSeqId, Chain, ChainId, CompId, Model,
@@ -137,11 +138,15 @@ pub(crate) struct StructureBuilder {
     stats: ParseStats,
     next_anonymous: u32,
     last_anonymous: Option<(usize, u32, u32)>,
+    remaining_residues: Option<usize>,
+    remaining_atoms: Option<usize>,
 }
 
 impl StructureBuilder {
     pub(crate) fn new(opts: ReadOptions) -> Self {
         Self {
+            remaining_residues: opts.limits.max_residues,
+            remaining_atoms: opts.limits.max_atoms,
             opts,
             models: Vec::with_capacity(1),
             model_index: HashMap::new(),
@@ -187,16 +192,16 @@ impl StructureBuilder {
     }
 
     /// Observe a coordinate record before atom and residue filtering.
-    pub(crate) fn select_model(&mut self, model_num: i32) -> bool {
+    pub(crate) fn select_model(&mut self, model_num: i32) -> Result<bool, MmCifError> {
         let selected = match self.opts.model {
             ModelSelect::All => true,
             ModelSelect::Number(n) => model_num == n,
             ModelSelect::First => *self.first_model.get_or_insert(model_num) == model_num,
         };
         if selected {
-            self.model_pos(model_num);
+            self.model_pos(model_num)?;
         }
-        selected
+        Ok(selected)
     }
 
     pub(crate) fn push(&mut self, record: AtomRecord, line: Option<u64>) -> Result<(), MmCifError> {
@@ -261,7 +266,7 @@ impl StructureBuilder {
             }
         };
         let chain = &mut self.models[model_pos].chains[chain_pos as usize];
-        let res_pos = chain.residue_pos(key, &record);
+        let res_pos = chain.residue_pos(key, &record, &mut self.remaining_residues)?;
         let residue = &mut chain.residues[res_pos as usize];
 
         if residue.atoms.iter().any(|atom| {
@@ -270,6 +275,7 @@ impl StructureBuilder {
         }) {
             return Ok(());
         }
+        charge_one(&mut self.remaining_atoms, "assembled atoms")?;
         residue.atoms.push(Atom {
             name: record.name,
             altloc: record.altloc.as_ref().and_then(AltlocId::as_byte),
@@ -287,16 +293,21 @@ impl StructureBuilder {
         Ok(())
     }
 
-    fn model_pos(&mut self, num: i32) -> usize {
+    fn model_pos(&mut self, num: i32) -> Result<usize, MmCifError> {
         if let Some(pos) = self.last_model
             && self.models[pos].num == num
         {
-            return pos;
+            return Ok(pos);
         }
         let pos = match self.model_index.get(&num) {
             Some(&pos) => pos,
             None => {
                 let pos = self.models.len();
+                check_count(
+                    pos.saturating_add(1),
+                    self.opts.limits.max_models,
+                    "assembled models",
+                )?;
                 self.models.push(ModelBuild {
                     num,
                     chains: Vec::new(),
@@ -308,7 +319,7 @@ impl StructureBuilder {
             }
         };
         self.last_model = Some(pos);
-        pos
+        Ok(pos)
     }
 
     pub(crate) fn finish(
@@ -449,11 +460,16 @@ impl ModelBuild {
 }
 
 impl ChainBuild {
-    fn residue_pos(&mut self, key: ResKey, record: &AtomRecord) -> u32 {
+    fn residue_pos(
+        &mut self,
+        key: ResKey,
+        record: &AtomRecord,
+        remaining: &mut Option<usize>,
+    ) -> Result<u32, MmCifError> {
         // Rows of one residue are contiguous in every well-formed file, so this
         // is the path that runs once per atom.
         if self.last_key.as_ref() == Some(&key) {
-            return self.last_pos;
+            return Ok(self.last_pos);
         }
         let pos = match self.index.get(&key) {
             // Rows of a residue split across the file (seen in concatenated and
@@ -461,7 +477,9 @@ impl ChainBuild {
             // creating a duplicate.
             Some(&pos) => pos,
             None => {
-                let pos = self.residues.len() as u32;
+                charge_one(remaining, "assembled residues")?;
+                let pos = u32::try_from(self.residues.len())
+                    .map_err(|_| MmCifError::ResourceLimit("residue index range"))?;
                 self.residues.push(Residue {
                     name: record.residue_name,
                     comp_id: record.comp_id,
@@ -480,7 +498,7 @@ impl ChainBuild {
         };
         self.last_key = Some(key);
         self.last_pos = pos;
-        pos
+        Ok(pos)
     }
 }
 

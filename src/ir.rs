@@ -1,5 +1,7 @@
 use crate::error::MmCifError;
+use crate::limits::check_count;
 use crate::model::{AltlocId, AtomName, AuthorSeqId, ChainId, CompId, Structure};
+use crate::options::ReadLimits;
 
 /// Flat, cache-friendly view of a single model. This is the stable contract for
 /// downstream analysis pipelines.
@@ -293,6 +295,16 @@ impl TryFrom<&Structure> for ProteinIR {
     type Error = crate::error::MmCifError;
 
     fn try_from(structure: &Structure) -> Result<Self, Self::Error> {
+        Self::from_structure_with_limits(structure, ReadLimits::default())
+    }
+}
+
+impl ProteinIR {
+    /// Flatten a single model with an explicit budget for the copied output.
+    pub fn from_structure_with_limits(
+        structure: &Structure,
+        limits: ReadLimits,
+    ) -> Result<Self, MmCifError> {
         if structure.models.len() != 1 {
             return Err(crate::error::MmCifError::InvalidModelCount(
                 structure.models.len(),
@@ -301,7 +313,13 @@ impl TryFrom<&Structure> for ProteinIR {
         let model = &structure.models[0];
         let atom_total = structure.atom_count();
         let residue_total = structure.residue_count();
-        if u32::try_from(atom_total).is_err() || u32::try_from(residue_total).is_err() {
+        check_count(1, limits.max_models, "ProteinIR models")?;
+        check_count(atom_total, limits.max_atoms, "ProteinIR atoms")?;
+        check_count(residue_total, limits.max_residues, "ProteinIR residues")?;
+        if u32::try_from(atom_total).is_err()
+            || u32::try_from(residue_total).is_err()
+            || u32::try_from(model.chains.len()).is_err()
+        {
             return Err(MmCifError::ResourceLimit("ProteinIR index range"));
         }
 

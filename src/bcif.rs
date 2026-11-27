@@ -297,7 +297,7 @@ fn build(
                 continue;
             }
         };
-        if !builder.select_model(model) {
+        if !builder.select_model(model)? {
             continue;
         }
 

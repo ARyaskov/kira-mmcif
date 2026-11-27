@@ -108,7 +108,7 @@ pub(crate) fn parse_pdb<R: BufRead>(
             builder.bad_row(Some(line_no), "coordinate outside a valid PDB MODEL")?;
             continue;
         };
-        if !builder.select_model(model_num) {
+        if !builder.select_model(model_num)? {
             continue;
         }
 

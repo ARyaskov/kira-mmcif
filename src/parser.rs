@@ -531,7 +531,7 @@ impl RowAcc {
         let Some(model) = self.model else {
             return builder.bad_row(self.model_error_line.or(line), "invalid pdbx_PDB_model_num");
         };
-        if !builder.select_model(model) || self.filtered {
+        if !builder.select_model(model)? || self.filtered {
             return Ok(());
         }
         let Some(name) = self.name else {
