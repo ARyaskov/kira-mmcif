@@ -1,0 +1,98 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: >-
+      github.repository == 'ARyaskov/kira-mmcif' &&
+      github.ref_type == 'tag' &&
+      !github.event.deleted &&
+      !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.registry.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the release tag
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              package = tomllib.load(manifest)["package"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
+              raise SystemExit("Expected a release tag in vMAJOR.MINOR.PATCH format")
+          if package["name"] != "kira-mmcif" or tag != f"v{package['version']}":
+              raise SystemExit("Release tag does not match the kira-mmcif package version")
+          PY
+      - name: Check the crates.io index
+        id: registry
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          index=$(curl --fail --silent --show-error --retry 3 --max-time 20 \
+            https://index.crates.io/ki/ra/kira-mmcif)
+          published=$(jq --slurp --arg version "$version" \
+            'if length == 0 or any(.[]; .name != "kira-mmcif" or (.vers | type) != "string")
+             then error("Unexpected crates.io index response")
+             else any(.[]; .vers == $version) end' <<< "$index")
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          if [[ "$published" == true ]]; then
+            printf 'kira-mmcif %s is already present on crates.io.\n' "$version"
+          fi
+
+  ci:
+    needs: prepare
+    if: needs.prepare.outputs.published == 'false'
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the release package
+        run: cargo publish --dry-run --locked --all-features
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up the repository Rust toolchain
+        run: cargo --version
+      - name: Exchange the GitHub OIDC token
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: crates-io
+      - name: Publish the verified crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+        run: cargo publish --locked --no-verify
